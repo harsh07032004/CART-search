@@ -6,26 +6,36 @@
       "ndcg10": 0.4895309753709937,
       "exact10": 0.48818888888888895,
       "zero": 0.008,
-      "p50_ms": 12.632900034077466
+      "p50_ms": 6.547899974975735
     },
     "CART rules only": {
-      "ndcg10": 0.49588939927683234,
-      "exact10": 0.49927777777777754,
-      "zero": 0.016,
-      "p50_ms": 57.39159998483956
+      "ndcg10": 0.4889482938990533,
+      "exact10": 0.4902095238095238,
+      "zero": 0.013333333333333334,
+      "p50_ms": 42.46229998534545
     },
     "CART hybrid (v3)": {
-      "ndcg10": 0.5470027828950574,
-      "exact10": 0.5542687830687834,
+      "ndcg10": 0.5351222524553444,
+      "exact10": 0.5406095238095239,
       "zero": 0.004,
-      "p50_ms": 123.57969995355234
+      "p50_ms": 98.90989999985322
     },
     "CART v4: hybrid + re-ranker (top 20)": {
-      "ndcg10": 0.5671449429534046,
-      "exact10": 0.5759761904761904,
+      "ndcg10": 0.5544986345330467,
+      "exact10": 0.5634153439153439,
       "zero": 0.004,
-      "p50_ms": 315.5494999955408
+      "p50_ms": 247.75079998653382
     }
   },
-  "task1_rerank_judged": null
+  "task1_rerank_judged": {
+    "BM25 order": 0.8219946578627896,
+    "Original re-ranker": 0.8350407791973841,
+    "Fine-tuned re-ranker (shipped)": 0.8491447858502956
+  },
+  "original_v2_before_this_change": {
+    "ndcg10": 0.345,
+    "exact10": 0.349,
+    "note": "commit 2de0bfd, same queries and index"
+  },
+  "note": "Shipped config: a typed brand filters. Brand-as-preference scored 0.567 NDCG@10 but could show another brand first for 'adidas shoes'."
 }

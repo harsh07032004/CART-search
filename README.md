@@ -64,10 +64,10 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Typo categories** | `"sheos for men"` now resolves to `shoes` (lemmatisation breaks on typos, so the surface form is also fuzzy-matched) |
 | **`POST /resync` + `GET /sync-status`** | The resync routine existed but had no endpoint |
 | **Update/delete are synced too** | Only creates used to be retried; a failed MongoDB update still changed Elasticsearch. Now MongoDB goes first, and every missed ES write is recorded and replayed (`tests/test_sync.py`) |
-| **v3: tested on real Amazon queries (ESCI)** | NDCG@10 0.345 → 0.567 on 750 held-out queries (plain BM25: 0.490); see *Tested on real Amazon search queries* below |
+| **v3: tested on real Amazon queries (ESCI)** | NDCG@10 0.345 → 0.554 on 750 held-out queries (plain BM25: 0.490); see *Tested on real Amazon search queries* below |
 | **Meaning-based search + RRF** | bge-small ONNX vectors in Elasticsearch, fused with keyword results; finds products when no keyword matches |
 | **Safer query understanding** | No typo-correction of real words, filters only on certain matches, main-noun rule, user's own words always count |
-| **v4: fine-tuned re-ranker (stage 3)** | Re-orders the top 20 with a small cross-encoder fine-tuned on Amazon ESCI pairs: NDCG@10 0.547 → 0.567, KDD Cup Task 1 0.822 (BM25) → 0.849 |
+| **v4: fine-tuned re-ranker (stage 3)** | Re-orders the top 20 with a small cross-encoder fine-tuned on Amazon ESCI pairs: NDCG@10 0.535 → 0.554, KDD Cup Task 1 0.822 (BM25) → 0.849 |
 | **Similar-products + analytics endpoints** | The frontend already called `/recommendations/*` and `/analytics/*`, which returned 404 — the "similar products" strip was always empty |
 | **Cache invalidation on writes** | Updates/deletes now clear cached searches instead of serving stale results for 2 minutes |
 | **Optional API key on writes** | Set `ADMIN_API_KEY` to require `X-API-Key` on POST/PUT/DELETE/resync |
@@ -113,9 +113,9 @@ Search works in **3 simple stages**:
 |---|---|---|---|
 | CART v2 as it was (commit `2de0bfd`) | 0.345 | 34.9% | 1.3% |
 | Plain BM25, no query understanding | 0.490 | 48.8% | 0.8% |
-| CART stage 1 only (rules) | 0.496 | 49.9% | 1.6% |
-| CART stages 1-2 (rules + keyword + meaning) | 0.547 | 55.4% | 0.4% |
-| **CART stages 1-3 (+ fine-tuned re-ranker)** (shipped) | **0.567** | **57.6%** | **0.4%** |
+| CART stage 1 only (rules) | 0.489 | 49.0% | 1.3% |
+| CART stages 1-2 (rules + keyword + meaning) | 0.535 | 54.1% | 0.4% |
+| **CART stages 1-3 (+ fine-tuned re-ranker)** (shipped) | **0.554** | **56.3%** | **0.4%** |
 
 The official **KDD Cup 2022 Task 1** setting is easier: re-order each query's own ~20 judged products. There, BM25 scores 0.822, the original re-ranker 0.835 and the fine-tuned one **0.849**. It's reported separately because it is a different task from searching all 20k products.
 
@@ -139,7 +139,7 @@ General rules replaced the over-eager behaviour (none of them is a per-query pat
 
 What didn't make the cut: a LightGBM learning-to-rank layer on top (+0.03 NDCG on the tuning set) was dropped because the extra features and training pipeline weren't worth the complexity. Fine-tuning only on judged pairs also taught me something: it improved re-ordering judged lists, but re-ranking the top 50 search results got slightly *worse*, because the model never saw the unrelated products search returns. Re-ranking only the top 20 avoids that.
 
-**Honest caveats.** ESCI products have no price or category, so a category is derived from titles with CART's own vocabulary (23% of products get one), and price/"newest" sorting can't be judged here. The sample is small next to Amazon's catalog. Rules alone only tie plain BM25 on this data; the measured gains come from meaning search and the re-ranker, while the rules provide filters, sorting and typo handling for users. Full search across 20k products tops out around 0.57 NDCG@10 with these small free CPU models; going much higher would need larger models or a GPU.
+**Honest caveats.** ESCI products have no price or category, so a category is derived from titles with CART's own vocabulary (23% of products get one), and price/"newest" sorting can't be judged here. The sample is small next to Amazon's catalog. Rules alone only tie plain BM25 on this data; the measured gains come from meaning search and the re-ranker, while the rules provide filters, sorting and typo handling for users. Full search across 20k products tops out around 0.55-0.57 NDCG@10 with these small free CPU models; going much higher would need larger models or a GPU.
 
 ## 🧠 NLP Engine — How It Works
 
