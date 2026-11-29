@@ -376,11 +376,10 @@ class ProductService:
             else:
                 filter_clauses.append({"term": {"category": parsed["category"]}})
         if parsed["brand"]:
-            # With an explicit order ("cheapest adidas shoes") results are
-            # ranked by price, so a preference can't show: filter instead.
-            if "brand" in fuzzy or (settings.BRAND_MODE == "boost" and not parsed.get("sort_by")):
-                # Brand as a strong preference instead of a hard rule: catalog
-                # brand fields are often inconsistent ("Nike" vs "NIKE Inc").
+            # A brand the user typed exactly is a rule: "adidas shoes" shows
+            # Adidas (the fallback relaxes it if Adidas has nothing). A
+            # typo-corrected guess only lifts matching products up the list.
+            if "brand" in fuzzy or settings.BRAND_MODE == "boost":
                 should_clauses.append({"term": {"brand": {"value": parsed["brand"], "boost": 6.0}}})
             else:
                 filter_clauses.append({"term": {"brand": parsed["brand"]}})

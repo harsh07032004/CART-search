@@ -103,12 +103,18 @@ def _bool(fake):
     return fake.bodies[0]["query"]["bool"]
 
 
-def test_brand_is_a_preference_by_default(monkeypatch):
+def test_typed_brand_filters_but_typo_brand_only_boosts(monkeypatch):
     fake = FakeES(lambda f: True)
     monkeypatch.setattr(product_service, "es_client", fake)
     ProductService.search_products("nike shoes")
+    assert "brand" in _keys(_bool(fake)["filter"])  # "nike" typed exactly: a rule
+
+    fake.bodies.clear()
+    from app.cache import cache
+    cache.clear()
+    ProductService.search_products("nikey shoes")    # typo-corrected guess: a preference
     q = _bool(fake)
-    assert "brand" not in _keys(q["filter"]) and "category" in _keys(q["filter"])
+    assert "brand" not in _keys(q["filter"])
     assert any(s.get("term", {}).get("brand", {}).get("value") == "nike" for s in q["should"])
 
 

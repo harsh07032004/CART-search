@@ -194,8 +194,14 @@ def nlp_status():
     """Detailed NLP engine status — useful for debugging cold-start issues."""
     try:
         from app.utils.query_parser import BRANDS, CATALOG_VOCAB, RAW_CATEGORIES, SYNONYM_MAP
-        from app.db import es_client
+        from app.db import EMBED_STATUS, es_client
         from app.utils import embeddings
+
+        try:
+            info = es_client.info()["version"]
+            es_version = f"{info.get('distribution', 'elasticsearch')} {info['number']}"
+        except Exception as e:
+            es_version = f"unknown ({type(e).__name__})"
 
         try:
             with_vectors = es_client.count(index=settings.ES_INDEX, body={
@@ -210,6 +216,8 @@ def nlp_status():
             "synonym_groups": {k: len(v) for k, v in SYNONYM_MAP.items()},
             "search_mode": settings.SEARCH_MODE if embeddings.ENABLED else "keyword",
             "products_with_vectors": with_vectors,
+            "vector_fill": EMBED_STATUS,
+            "es_version": es_version,
         }
     except Exception as e:
         return {"nlp_ready": _nlp_ready, "error": str(e)}

@@ -71,6 +71,10 @@ def add_embeddings(docs: list) -> list:
     return docs
 
 
+# What the background vector fill did last (shown by GET /nlp-status).
+EMBED_STATUS: dict = {"state": "not started"}
+
+
 def ensure_embeddings(batch: int = 200) -> int:
     """Older indexes were created without vectors: add the mapping and
     backfill every product that has none. Returns how many were filled."""
@@ -78,7 +82,9 @@ def ensure_embeddings(batch: int = 200) -> int:
     from elasticsearch import helpers
 
     if not embeddings.ENABLED:
+        EMBED_STATUS.update(state="disabled")
         return 0
+    EMBED_STATUS.update(state="running", filled=0)
     try:
         props = es_client.indices.get_mapping(index=settings.ES_INDEX)[settings.ES_INDEX]["mappings"].get("properties", {})
         if "embedding" not in props:
@@ -95,11 +101,14 @@ def ensure_embeddings(batch: int = 200) -> int:
             helpers.bulk(es_client, ({"_op_type": "update", "_index": settings.ES_INDEX, "_id": h["_id"],
                                       "doc": {"embedding": v}} for h, v in zip(part, vecs)))
             filled += len(part)
+            EMBED_STATUS["filled"] = filled
+        EMBED_STATUS.update(state="done", missing_at_start=len(missing))
         if filled:
             es_client.indices.refresh(index=settings.ES_INDEX)
             print(f"Backfilled embeddings for {filled} products")
         return filled
     except Exception as e:
+        EMBED_STATUS.update(state="failed", error=f"{type(e).__name__}: {e}"[:300])
         print(f"Embedding backfill skipped: {e}")
         return 0
 
