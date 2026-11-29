@@ -46,9 +46,9 @@ VECTORS = Path(os.environ.get("ESCI_VECTORS", HERE.parents[3] / "data" / "esci_v
 # name: (search mode, brand mode, re-rank); None = plain BM25 baseline, no parsing
 SYSTEMS = {
     "Plain BM25 (no query understanding)": None,
-    "CART rules only":                     ("keyword", "boost", False),
-    "CART hybrid (v3)":                    ("hybrid", "boost", False),
-    "CART v4: hybrid + re-ranker (top 20)": ("hybrid", "boost", True),
+    "CART rules only":                     ("keyword", "filter", False),
+    "CART hybrid (v3)":                    ("hybrid", "filter", False),
+    "CART v4: hybrid + re-ranker (top 20)": ("hybrid", "filter", True),
 }
 
 

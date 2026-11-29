@@ -17,6 +17,34 @@ synonym_collection = db["synonyms"]
 # Elasticsearch
 es_client = Elasticsearch(settings.ES_HOST)
 
+_ENGINE: dict = {}
+
+
+def is_opensearch() -> bool:
+    """The hosted demo runs OpenSearch, local/CI run Elasticsearch: vectors
+    use a different field type and query in each."""
+    if "os" not in _ENGINE:
+        try:
+            _ENGINE["os"] = es_client.info()["version"].get("distribution") == "opensearch"
+        except Exception:
+            _ENGINE["os"] = False
+    return _ENGINE["os"]
+
+
+def vector_mapping() -> dict:
+    if is_opensearch():
+        return {"type": "knn_vector", "dimension": 384}
+    return {"type": "dense_vector", "dims": 384}
+
+
+def vector_script(qv: list) -> dict:
+    """Score = 1 + cosine similarity, on both engines."""
+    if is_opensearch():
+        return {"source": "knn_score", "lang": "knn",
+                "params": {"field": "embedding", "query_value": qv, "space_type": "cosinesimil"}}
+    return {"source": "cosineSimilarity(params.qv, 'embedding') + 1.0", "params": {"qv": qv}}
+
+
 def init_es_index():
     """Ensures the Elasticsearch index exists with proper mapping."""
     if not es_client.indices.exists(index=settings.ES_INDEX):
@@ -38,7 +66,7 @@ def init_es_index():
                             "stock": {"type": "integer"},
                             "color": {"type": "keyword"},
                             "gender": {"type": "keyword"},
-                            "embedding": {"type": "dense_vector", "dims": 384},
+                            "embedding": vector_mapping(),
                         }
                     }
                 }
@@ -89,7 +117,7 @@ def ensure_embeddings(batch: int = 200) -> int:
         props = es_client.indices.get_mapping(index=settings.ES_INDEX)[settings.ES_INDEX]["mappings"].get("properties", {})
         if "embedding" not in props:
             es_client.indices.put_mapping(index=settings.ES_INDEX,
-                                          body={"properties": {"embedding": {"type": "dense_vector", "dims": 384}}})
+                                          body={"properties": {"embedding": vector_mapping()}})
         missing = es_client.search(index=settings.ES_INDEX, body={
             "size": 10000, "_source": ["name", "brand", "color", "category"],
             "query": {"bool": {"must_not": [{"exists": {"field": "embedding"}}]}}})["hits"]["hits"]

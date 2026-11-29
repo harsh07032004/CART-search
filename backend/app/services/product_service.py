@@ -15,7 +15,7 @@ from datetime import datetime
 
 from bson import ObjectId
 from app import models
-from app.db import product_collection, es_client, db, settings
+from app.db import product_collection, es_client, db, settings, vector_script
 from app.utils.query_parser import parse_query, get_autocomplete_suggestions
 from app.cache import cache, cache_key, cached
 
@@ -495,8 +495,7 @@ class ProductService:
                 "query": {
                     "script_score": {
                         "query": {"bool": {"filter": filter_clauses + [{"exists": {"field": "embedding"}}]}},
-                        "script": {"source": "cosineSimilarity(params.qv, 'embedding') + 1.0",
-                                   "params": {"qv": qv}},
+                        "script": vector_script(qv),
                     }
                 },
                 "_source": {"excludes": ["embedding"]},
