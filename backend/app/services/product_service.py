@@ -125,6 +125,10 @@ def _map_hit(hit: dict) -> dict:
     return data
 
 
+# Last meaning-search failure, shown by GET /nlp-status.
+SEMANTIC_STATUS: dict = {}
+
+
 def _rrf_merge(rankings: List[List[dict]], size: int, k: int = 60) -> List[dict]:
     """Reciprocal rank fusion: score(product) = sum of 1 / (k + rank) over the
     keyword and semantic lists. Uses ranks only, so the two very different
@@ -501,8 +505,10 @@ class ProductService:
                 "_source": {"excludes": ["embedding"]},
             }
             res = es_client.search(index=settings.ES_INDEX, body=body)
+            SEMANTIC_STATUS.update(last_ok_hits=len(res["hits"]["hits"]), last_error=None)
             return [_map_hit(h) for h in res["hits"]["hits"]]
         except Exception as e:  # keyword results still stand
+            SEMANTIC_STATUS["last_error"] = f"{type(e).__name__}: {e}"[:400]
             print(f"Semantic search skipped: {e}")
             return []
 

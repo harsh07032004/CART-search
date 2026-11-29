@@ -217,6 +217,7 @@ def nlp_status():
             "search_mode": settings.SEARCH_MODE if embeddings.ENABLED else "keyword",
             "products_with_vectors": with_vectors,
             "vector_fill": EMBED_STATUS,
+            "semantic_search": __import__("app.services.product_service", fromlist=["x"]).SEMANTIC_STATUS,
             "es_version": es_version,
         }
     except Exception as e:
