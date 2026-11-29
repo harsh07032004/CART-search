@@ -64,6 +64,10 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Typo categories** | `"sheos for men"` now resolves to `shoes` (lemmatisation breaks on typos, so the surface form is also fuzzy-matched) |
 | **`POST /resync` + `GET /sync-status`** | The resync routine existed but had no endpoint |
 | **Update/delete are synced too** | Only creates used to be retried; a failed MongoDB update still changed Elasticsearch. Now MongoDB goes first, and every missed ES write is recorded and replayed (`tests/test_sync.py`) |
+| **v3: tested on real Amazon queries (ESCI)** | NDCG@10 0.345 → 0.567 on 750 held-out queries (plain BM25: 0.490); see *Tested on real Amazon search queries* below |
+| **Meaning-based search + RRF** | bge-small ONNX vectors in Elasticsearch, fused with keyword results; finds products when no keyword matches |
+| **Safer query understanding** | No typo-correction of real words, filters only on certain matches, main-noun rule, user's own words always count |
+| **v4: fine-tuned re-ranker (stage 3)** | Re-orders the top 20 with a small cross-encoder fine-tuned on Amazon ESCI pairs: NDCG@10 0.547 → 0.567, KDD Cup Task 1 0.822 (BM25) → 0.849 |
 | **Similar-products + analytics endpoints** | The frontend already called `/recommendations/*` and `/analytics/*`, which returned 404 — the "similar products" strip was always empty |
 | **Cache invalidation on writes** | Updates/deletes now clear cached searches instead of serving stale results for 2 minutes |
 | **Optional API key on writes** | Set `ADMIN_API_KEY` to require `X-API-Key` on POST/PUT/DELETE/resync |
@@ -90,6 +94,52 @@ python eval/eval_parser.py   # parser accuracy + latency
 ```
 
 ---
+
+## 📏 Tested on real Amazon search queries (ESCI)
+
+The 50-query benchmark above was written by me. To know whether CART actually ranks well, it is now also scored on **Amazon's Shopping Queries Dataset (ESCI)**: real queries whose results were judged by people as *Exact / Substitute / Complement / Irrelevant* ([paper](https://arxiv.org/abs/2206.06588), Apache-2.0).
+
+* **Sample** (`backend/eval/esci/prepare.py`, fixed seed): 1,000 English queries and all 20,137 products judged for them, in one index, so every query has to find its products among ~20k others. 250 queries were used for tuning, **750 were held back** and only scored at the end.
+* **Metric:** NDCG@10 (ranking quality, 1.0 = perfect order; gains E=1, S=0.1, C=0.01) and the share of each query's Exact products found in the top 10.
+* **Reproduce:** `python eval/esci/run.py --split test` against any Elasticsearch 7.x (results in `eval/esci/results_test.json`).
+
+Search works in **3 simple stages**:
+
+1. **Understand the query** (rules): brand, category, colour, price, sort order.
+2. **Find candidates**: keyword search (BM25) + meaning search (embeddings), merged by rank (RRF).
+3. **Re-rank the top 20**: a small model reads *query + product title together* and puts the best matches first.
+
+| 750 held-out queries | NDCG@10 | Exact in top 10 | No results |
+|---|---|---|---|
+| CART v2 as it was (commit `2de0bfd`) | 0.345 | 34.9% | 1.3% |
+| Plain BM25, no query understanding | 0.490 | 48.8% | 0.8% |
+| CART stage 1 only (rules) | 0.496 | 49.9% | 1.6% |
+| CART stages 1-2 (rules + keyword + meaning) | 0.547 | 55.4% | 0.4% |
+| **CART stages 1-3 (+ fine-tuned re-ranker)** (shipped) | **0.567** | **57.6%** | **0.4%** |
+
+The official **KDD Cup 2022 Task 1** setting is easier: re-order each query's own ~20 judged products. There, BM25 scores 0.822, the original re-ranker 0.835 and the fine-tuned one **0.849**. It's reported separately because it is a different task from searching all 20k products.
+
+**What the benchmark exposed, and what changed.** On real queries the old parser was *worse than plain keyword search*. With 1,000 real brand names almost any word is "close" to some brand, and a wrong guess became a hard filter:
+
+| Query | Old parser | Result |
+|---|---|---|
+| aquarium light | brand = *aquarius* | wrong brand filtered → 0 relevant |
+| men's ivory dress shirts | category = *dresses* | 0 relevant |
+| low waisted mini skirt | category = *shirts* | 0 relevant |
+
+General rules replaced the over-eager behaviour (none of them is a per-query patch):
+
+1. **Only typo-correct unknown words.** A word the catalog uses, or a common English word (the ~20k whole words in the embedding model's vocabulary), is never "corrected". `sheos`/`samusng` are still fixed; `aquarium`/`skirt`/`wear` no longer are. Elasticsearch fuzziness is limited the same way (no fuzzy match under 5 letters, first letter fixed), so "wear" can't match "gear".
+2. **Filter only on what is certain.** Typo-corrected or synonym-only matches ("top" → shirts) lift products up the ranking instead of removing everything else. A named brand is a strong preference, except with an explicit sort ("cheapest adidas shoes"), where it filters.
+3. **The main noun wins:** "dress *shirts*", "jean *jacket*".
+4. **Text relevance is never thrown away.** The user's own words (not synonym rewrites) always count, even when most of the query became filters.
+5. **Meaning-based search** (`app/utils/embeddings.py`): bge-small (8-bit ONNX, 32 MB, CPU) vectors in an Elasticsearch `dense_vector` field, same hard filters, merged with the keyword results by reciprocal rank fusion. "something warm to wear in winter" returns 0 results by keywords and fleece jackets with meaning search. ~300 MB RAM in total; `SEMANTIC_SEARCH=0` turns it off.
+
+6. **Stage 3, re-ranker** (`app/utils/reranker.py`): a cross-encoder (MiniLM-L6, 23 MB, 8-bit ONNX, CPU) re-orders only the top 20 candidates, so the free server stays fast (~0.3 s per search here). It started as a model trained on web search (MS MARCO) and was **fine-tuned on ~36k labelled Amazon query-product pairs** from ESCI's *train* split (`eval/esci/finetune_reranker.py`, 2 epochs on a laptop CPU; never on benchmark queries). If it fails, search keeps the stage-2 order. `RERANK=0` turns it off.
+
+What didn't make the cut: a LightGBM learning-to-rank layer on top (+0.03 NDCG on the tuning set) was dropped because the extra features and training pipeline weren't worth the complexity. Fine-tuning only on judged pairs also taught me something: it improved re-ordering judged lists, but re-ranking the top 50 search results got slightly *worse*, because the model never saw the unrelated products search returns. Re-ranking only the top 20 avoids that.
+
+**Honest caveats.** ESCI products have no price or category, so a category is derived from titles with CART's own vocabulary (23% of products get one), and price/"newest" sorting can't be judged here. The sample is small next to Amazon's catalog. Rules alone only tie plain BM25 on this data; the measured gains come from meaning search and the re-ranker, while the rules provide filters, sorting and typo handling for users. Full search across 20k products tops out around 0.57 NDCG@10 with these small free CPU models; going much higher would need larger models or a GPU.
 
 ## 🧠 NLP Engine — How It Works
 

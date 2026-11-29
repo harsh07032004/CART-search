@@ -322,11 +322,14 @@ def seed():
 
     # ── Elasticsearch bulk index ──
     print("Indexing to Elasticsearch...")
+    from app.db import add_embeddings
+
+    es_docs = [{k: v for k, v in product.items() if k != "_id"} for product in products]
+    add_embeddings(es_docs)  # vectors for meaning-based search (no-op if disabled)
     bulk_body = []
-    for product in products:
+    for product, es_doc in zip(products, es_docs):
         doc_id = str(product["_id"]) if "_id" in product else str(ObjectId())
         bulk_body.append({"index": {"_index": settings.ES_INDEX, "_id": doc_id}})
-        es_doc = {k: v for k, v in product.items() if k != "_id"}
         bulk_body.append(es_doc)
 
     response = es_client.bulk(body=bulk_body)

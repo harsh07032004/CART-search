@@ -119,6 +119,14 @@ async def _load_nlp_data():
             update_entities(new_brands=brands, new_categories=categories)
             print(f"Startup: NLP loaded - {len(brands)} brands, {len(categories)} categories")
 
+        # Words the catalog uses are real words, never "typos" to correct.
+        from elasticsearch import helpers
+        from app.utils.query_parser import set_catalog_vocab
+
+        names = (h["_source"].get("name", "") for h in helpers.scan(
+            es_client, index=settings.ES_INDEX, query={"_source": ["name"]}, size=1000))
+        print(f"Startup: catalog vocabulary {set_catalog_vocab(names)} words")
+
     except Exception as e:
         print(f"Warning: NLP startup load failed: {e}")
     finally:
@@ -185,12 +193,23 @@ def health_check():
 def nlp_status():
     """Detailed NLP engine status — useful for debugging cold-start issues."""
     try:
-        from app.utils.query_parser import BRANDS, RAW_CATEGORIES, SYNONYM_MAP
+        from app.utils.query_parser import BRANDS, CATALOG_VOCAB, RAW_CATEGORIES, SYNONYM_MAP
+        from app.db import es_client
+        from app.utils import embeddings
+
+        try:
+            with_vectors = es_client.count(index=settings.ES_INDEX, body={
+                "query": {"exists": {"field": "embedding"}}})["count"]
+        except Exception:
+            with_vectors = None
         return {
             "nlp_ready": _nlp_ready,
             "brand_count": len(BRANDS),
             "category_count": len(RAW_CATEGORIES),
+            "catalog_vocabulary": len(CATALOG_VOCAB),
             "synonym_groups": {k: len(v) for k, v in SYNONYM_MAP.items()},
+            "search_mode": settings.SEARCH_MODE if embeddings.ENABLED else "keyword",
+            "products_with_vectors": with_vectors,
         }
     except Exception as e:
         return {"nlp_ready": _nlp_ready, "error": str(e)}

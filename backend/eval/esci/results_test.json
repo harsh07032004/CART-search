@@ -1,0 +1,40 @@
+{
+  "split": "test",
+  "queries": 750,
+  "results": {
+    "Plain BM25 (no query understanding)": {
+      "ndcg10": 0.4895309753709937,
+      "exact10": 0.48818888888888895,
+      "zero": 0.008,
+      "p50_ms": 6.3649999792687595
+    },
+    "CART rules only": {
+      "ndcg10": 0.49588939927683234,
+      "exact10": 0.49927777777777754,
+      "zero": 0.016,
+      "p50_ms": 53.972900030203164
+    },
+    "CART hybrid (v3)": {
+      "ndcg10": 0.5470027828950574,
+      "exact10": 0.5542687830687834,
+      "zero": 0.004,
+      "p50_ms": 119.06150000868365
+    },
+    "CART v4: hybrid + re-ranker (top 20)": {
+      "ndcg10": 0.5671449429534046,
+      "exact10": 0.5759761904761904,
+      "zero": 0.004,
+      "p50_ms": 278.32699997816235
+    }
+  },
+  "task1_rerank_judged": {
+    "BM25 order": 0.8219946578627896,
+    "Original re-ranker": 0.8350407791973841,
+    "Fine-tuned re-ranker (shipped)": 0.8491447858502956
+  },
+  "original_v2_before_this_change": {
+    "ndcg10": 0.345,
+    "exact10": 0.349,
+    "note": "commit 2de0bfd, same queries and index"
+  }
+}

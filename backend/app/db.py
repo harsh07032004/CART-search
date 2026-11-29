@@ -37,7 +37,8 @@ def init_es_index():
                             "discount": {"type": "integer"},
                             "stock": {"type": "integer"},
                             "color": {"type": "keyword"},
-                            "gender": {"type": "keyword"}
+                            "gender": {"type": "keyword"},
+                            "embedding": {"type": "dense_vector", "dims": 384},
                         }
                     }
                 }
@@ -47,4 +48,58 @@ def init_es_index():
             print(f"Error creating index: {e}")
     else:
         print(f"Index '{settings.ES_INDEX}' already exists.")
+        # Older indexes have no vectors: fill them in the background so the
+        # API starts serving (keyword search) right away.
+        import threading
+
+        threading.Thread(target=ensure_embeddings, daemon=True).start()
+
+
+def add_embeddings(docs: list) -> list:
+    """Attach a meaning vector to each product dict (in place). No-op when
+    semantic search is off or the model can't load, so indexing never fails
+    because of it."""
+    from app.utils import embeddings
+
+    if not embeddings.ENABLED or not docs:
+        return docs
+    try:
+        for doc, vec in zip(docs, embeddings.embed_products(docs)):
+            doc["embedding"] = vec
+    except Exception as e:
+        print(f"Embeddings skipped: {e}")
+    return docs
+
+
+def ensure_embeddings(batch: int = 200) -> int:
+    """Older indexes were created without vectors: add the mapping and
+    backfill every product that has none. Returns how many were filled."""
+    from app.utils import embeddings
+    from elasticsearch import helpers
+
+    if not embeddings.ENABLED:
+        return 0
+    try:
+        props = es_client.indices.get_mapping(index=settings.ES_INDEX)[settings.ES_INDEX]["mappings"].get("properties", {})
+        if "embedding" not in props:
+            es_client.indices.put_mapping(index=settings.ES_INDEX,
+                                          body={"properties": {"embedding": {"type": "dense_vector", "dims": 384}}})
+        missing = es_client.search(index=settings.ES_INDEX, body={
+            "size": 10000, "_source": ["name", "brand", "color", "category"],
+            "query": {"bool": {"must_not": [{"exists": {"field": "embedding"}}]}}})["hits"]["hits"]
+        filled = 0
+        for i in range(0, len(missing), batch):
+            part = missing[i:i + batch]
+            docs = [h["_source"] for h in part]
+            vecs = embeddings.embed_products(docs)
+            helpers.bulk(es_client, ({"_op_type": "update", "_index": settings.ES_INDEX, "_id": h["_id"],
+                                      "doc": {"embedding": v}} for h, v in zip(part, vecs)))
+            filled += len(part)
+        if filled:
+            es_client.indices.refresh(index=settings.ES_INDEX)
+            print(f"Backfilled embeddings for {filled} products")
+        return filled
+    except Exception as e:
+        print(f"Embedding backfill skipped: {e}")
+        return 0
 

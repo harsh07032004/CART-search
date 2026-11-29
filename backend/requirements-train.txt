@@ -1,0 +1,7 @@
+# Only for re-training the re-ranker (eval/esci/finetune_reranker.py). The API doesn't need these.
+-r requirements.txt
+torch>=2.3
+transformers>=4.44
+onnx>=1.16
+pandas>=2.0
+pyarrow>=15

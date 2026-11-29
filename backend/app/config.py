@@ -15,6 +15,14 @@ class Settings(BaseSettings):
     # default: a self-ping keeps a free Render service up 24/7 and uses the
     # whole account's 750 free hours, which then suspends every service.
     KEEP_ALIVE_URL: str = ""
+    # Search behaviour (measured on Amazon ESCI: see backend/eval/esci)
+    SEARCH_MODE: str = "hybrid"          # "hybrid" = keywords + meaning (RRF), "keyword" = BM25 only
+    BRAND_MODE: str = "boost"            # "boost" = brand ranks higher (best on ESCI), "filter" = brand must match
+    SEMANTIC_MIN_SIMILARITY: float = 0.55
+    TEXT_BOOST: float = 1.0              # weight of the whole-query text match
+    RERANK: bool = True                  # stage 3: cross-encoder re-ranks the top candidates
+    RERANK_DEPTH: int = 20               # how many top candidates it reorders (keeps the free host fast)
+    LOG_QUERIES: bool = False            # print every ES query body (debugging)
 
     model_config = {
         "env_file": os.path.join(os.path.dirname(os.path.abspath(__file__)), "../.env"),

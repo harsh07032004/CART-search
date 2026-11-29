@@ -82,7 +82,8 @@ SORT_INTENT_PATTERNS = {
         r"biggest\s+deal|max(?:imum)?\s+discount)\b"
     ],
     "newest": [
-        r"\b(new(?:est)?|latest|fresh|just\s+arrived|new\s+arrival(?:s)?|trending)\b"
+        # explicit cues only: "new anti-aging cream" is about the cream, not a sort order
+        r"\b(newest|latest|just\s+arrived|new\s+arrival(?:s)?)\b"
     ],
 }
 
@@ -237,8 +238,59 @@ def load_synonyms_from_db():
 # Low-level helpers
 # ---------------------------------------------------------------------------
 
+# Every word that appears in the catalog's product names. A query word the
+# catalog itself uses ("aquarium", "skirt", "books") is a real word, not a typo,
+# so it is never fuzzy-"corrected" into a brand or category ("aquarius",
+# "shirts", "boots"). Filled at startup by set_catalog_vocab().
+CATALOG_VOCAB: set[str] = set()
+_WORD = re.compile(r"[a-z0-9]+(?:['&][a-z0-9]+)*")
+
+
+def set_catalog_vocab(names) -> int:
+    """Learn the catalog's vocabulary from product names (and their lemmas)."""
+    words = set()
+    for name in names:
+        words.update(_WORD.findall((name or "").lower()))
+    CATALOG_VOCAB.update(words)
+    return len(CATALOG_VOCAB)
+
+
+@lru_cache(maxsize=1)
+def _english_words() -> frozenset:
+    """Common English words: the whole-word entries (4+ letters) of the
+    embedding model's tokenizer vocabulary (~20k words). Real words such as
+    "wear" or "steps" are in it; typos such as "sheos" or "samusng" are not.
+    Empty when semantic search is off (then only the catalog vocabulary counts)."""
+    try:
+        from app.utils import embeddings
+
+        if not embeddings.ENABLED:
+            return frozenset()
+        from huggingface_hub import hf_hub_download
+        from tokenizers import Tokenizer
+
+        vocab = Tokenizer.from_file(hf_hub_download(embeddings.REPO, "tokenizer.json")).get_vocab()
+        return frozenset(w for w in vocab if w.isalpha() and len(w) >= 4)
+    except Exception as e:
+        print(f"English word list unavailable: {e}")
+        return frozenset()
+
+
+def is_real_word(token: str) -> bool:
+    """A word the catalog uses or a common English word: never a typo."""
+    if token in CATALOG_VOCAB or token in _english_words():
+        return True
+    lemma = _lemma(token)
+    return lemma in CATALOG_VOCAB or lemma in _english_words()
+
+
+def _may_be_typo(token: str) -> bool:
+    """Only unknown words of 4+ letters are typo candidates."""
+    return len(token) >= 4 and not is_real_word(token)
+
+
 def _fuzzy_match(token: str, choices: list, threshold: int = 72) -> str | None:
-    if not choices or not token:
+    if not choices or not token or not _may_be_typo(token):
         return None
     result = process.extractOne(token, choices, scorer=fuzz.ratio)
     if result and result[1] >= threshold:
@@ -312,6 +364,8 @@ def build_did_you_mean(original_query: str, parsed: dict) -> str | None:
 def _is_known_word(token: str) -> bool:
     """True if a token is already a valid entity, synonym, intent or filler word,
     so it must never be 'corrected' (e.g. 'boat' -> 'boots', 'stock' -> 'fastrack')."""
+    if is_real_word(token):  # catalog word or common English word: not a typo
+        return True
     known = set(BRANDS) | set(RAW_CATEGORIES) | set(COLORS) | set(GENDERS) | STOP_WORDS
     lemma = _lemma(token).lower()
     for candidate in (token, lemma):
@@ -349,6 +403,8 @@ def parse_query(query: str) -> dict:
         "in_stock": False,
         "min_discount": None,
         "did_you_mean": None,
+        "fuzzy": [],   # fields found by typo-correction (less certain than exact matches)
+        "text": "",    # the query minus sort / price / discount phrases, for text relevance
     }
 
     # ---- 0. Sort intent (before price, so "cheapest" doesn't get swallowed) ----
@@ -389,8 +445,19 @@ def parse_query(query: str) -> dict:
             query = query[: m.start()] + query[m.end():]
             break
 
+    # Text relevance uses the user's own words (no synonym rewriting: titles
+    # say "earbuds", not "earphone"), minus the sort / discount / price phrases.
+    text = raw_query
+    for patterns in SORT_INTENT_PATTERNS.values():
+        for pat in patterns:
+            text = re.sub(pat, " ", text, flags=re.IGNORECASE)
+    text = re.sub(DISCOUNT_PATTERN, " ", text, flags=re.IGNORECASE)
+    for pattern, _ in PRICE_PATTERNS:
+        text = re.sub(pattern, " ", text)
+    result["text"] = re.sub(r"\s+", " ", text).strip()
     doc = nlp(query)
     used_tokens = set()  # track which token indices have been consumed
+    cat_word = None      # the query word the current category came from
 
     for i, token in enumerate(doc):
         if i in used_tokens:
@@ -415,6 +482,7 @@ def parse_query(query: str) -> dict:
             col = _fuzzy_match(norm, COLORS, threshold=85)  # tight — avoid 'god'→'gold'
             if col:
                 result["color"] = col
+                result["fuzzy"].append("color")
                 used_tokens.add(i) 
                 continue
 
@@ -432,29 +500,31 @@ def parse_query(query: str) -> dict:
                 used_tokens.add(i)
                 continue
 
-        # ---- 4. Category ----
-        if result["category"] is None:
-            # Direct match against raw categories (exact only at this point)
-            if norm in RAW_CATEGORIES:
-                result["category"] = norm
-                used_tokens.add(i)
-                continue
-            if norm_lemma in RAW_CATEGORIES:
-                result["category"] = norm_lemma
-                used_tokens.add(i)
-                continue
-
-            # Lemma-level exact match
+        # ---- 4. Category (exact / synonym / lemma) ----
+        # In English the main noun comes last: "dress shirts" are shirts,
+        # "jean jacket" is a jacket. So a later category word replaces an
+        # earlier one, and the earlier word goes back into the keywords.
+        exact_cat = None
+        if norm in RAW_CATEGORIES:
+            exact_cat = norm
+        elif norm_lemma in RAW_CATEGORIES:
+            exact_cat = norm_lemma
+        else:
             cat_lemma = _lemma(norm)
-            cat_matched = False
-            for raw_cat in RAW_CATEGORIES:
-                if _lemma(raw_cat) == cat_lemma:
-                    result["category"] = raw_cat
-                    used_tokens.add(i)
-                    cat_matched = True
-                    break
-            if cat_matched:
-                continue
+            exact_cat = next((rc for rc in RAW_CATEGORIES if _lemma(rc) == cat_lemma), None)
+        if exact_cat is not None:
+            if result["category"] is not None and cat_word is not None:
+                result["keywords"].append(cat_word)
+            result["category"] = exact_cat
+            # Reached only through a synonym ("top" -> shirts, "notebook" ->
+            # laptop)? Then it's a guess: rank it higher, don't filter on it.
+            if "category" in result["fuzzy"]:
+                result["fuzzy"].remove("category")
+            if _lemma(raw) != _lemma(exact_cat) and raw != exact_cat:
+                result["fuzzy"].append("category")
+            cat_word = lemma or raw
+            used_tokens.add(i)
+            continue
 
         # ---- 5. Brand — EXACT match comes before fuzzy category ----
         # This ensures known brand tokens (e.g. "boat") are never mis-classified
@@ -479,6 +549,8 @@ def parse_query(query: str) -> dict:
                 for raw_cat in RAW_CATEGORIES:
                     if _lemma(raw_cat) == fuzzy_cat_lemma:
                         result["category"] = raw_cat
+                        result["fuzzy"].append("category")
+                        cat_word = lemma or raw
                         used_tokens.add(i)
                         break
                 if result["category"]:
@@ -489,6 +561,7 @@ def parse_query(query: str) -> dict:
             br = _fuzzy_match(norm, BRANDS, threshold=72)
             if br:
                 result["brand"] = br
+                result["fuzzy"].append("brand")
                 used_tokens.add(i)
                 continue
 

@@ -55,8 +55,11 @@ def names(results):
 
 
 def test_structured_filters(client):
+    # category and price are filters; the brand is a strong preference
+    # (measured better on Amazon ESCI), so Nike comes first
     r = client.get("/search", params={"q": "nike shoes under 3000"}).json()
-    assert names(r) == ["Air Zoom Running Shoes"]
+    assert names(r)[0] == "Air Zoom Running Shoes"
+    assert all(p["category"] == "shoes" and p["price"] <= 3000 for p in r)
 
 
 def test_sort_intent(client):

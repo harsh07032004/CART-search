@@ -74,8 +74,11 @@ def _record_sync_failure(doc_id: str, op: str) -> None:
 
 
 def _es_doc_from_mongo(doc: dict) -> dict:
+    from app.db import add_embeddings
+
     es_doc = {k: v for k, v in doc.items() if k != "_id"}
     es_doc["mongo_id"] = str(doc["_id"])
+    add_embeddings([es_doc])
     return es_doc
 
 
@@ -110,6 +113,7 @@ def _es_delete_with_retry(doc_id: str, max_attempts: int = 3) -> bool:
 def _map_hit(hit: dict) -> dict:
     """Normalize an ES hit into a consistent frontend-ready dict."""
     data = hit["_source"].copy()
+    data.pop("embedding", None)
     data["id"] = hit["_id"]
     # Computed average rating from userRatings array
     user_ratings = data.get("userRatings", [])
@@ -119,6 +123,20 @@ def _map_hit(hit: dict) -> dict:
     else:
         data.setdefault("rating", data.get("rating", 0.0))
     return data
+
+
+def _rrf_merge(rankings: List[List[dict]], size: int, k: int = 60) -> List[dict]:
+    """Reciprocal rank fusion: score(product) = sum of 1 / (k + rank) over the
+    keyword and semantic lists. Uses ranks only, so the two very different
+    score scales (BM25 vs cosine) need no calibration."""
+    scores: dict = {}
+    docs: dict = {}
+    for ranking in rankings:
+        for rank, doc in enumerate(ranking):
+            scores[doc["id"]] = scores.get(doc["id"], 0.0) + 1.0 / (k + rank + 1)
+            docs.setdefault(doc["id"], doc)
+    order = sorted(scores, key=lambda i: -scores[i])
+    return [docs[i] for i in order[:size]]
 
 
 def _invalidate_caches() -> None:
@@ -132,7 +150,8 @@ def _parse_or_plain(query: str, nlp_ready: bool) -> dict:
     """Parse with NLP, or fall back to a plain keyword query during cold start."""
     if nlp_ready:
         parsed = parse_query(query)
-        print(f"NLP Parsed: {json.dumps(parsed, default=str)}")
+        if settings.LOG_QUERIES:
+            print(f"NLP Parsed: {json.dumps(parsed, default=str)}")
         return parsed
     return {
         "keywords": [query.strip()],
@@ -142,6 +161,8 @@ def _parse_or_plain(query: str, nlp_ready: bool) -> dict:
         "sort_by": None, "is_sale": False,
         "in_stock": False, "min_discount": None,
         "did_you_mean": None,
+        "fuzzy": [],
+        "text": query.strip(),
     }
 
 
@@ -191,6 +212,9 @@ class ProductService:
         # 2. Elasticsearch (secondary) — with retry
         es_doc = {k: v for k, v in product_dict.items() if k != "_id"}
         es_doc["mongo_id"] = str_id
+        from app.db import add_embeddings
+
+        add_embeddings([es_doc])
         _es_index_with_retry(str_id, es_doc)
 
         # Invalidate product-list cache
@@ -239,6 +263,7 @@ class ProductService:
                     }
                 },
                 "sort": sort_clause,
+                "_source": {"excludes": ["embedding"]},
             }
             try:
                 res = es_client.search(index=settings.ES_INDEX, body=body)
@@ -332,17 +357,33 @@ class ProductService:
                 "multi_match": {
                     "query": " ".join(effective_keywords),
                     "fields": ["name^5", "description^2", "brand^3", "category^3", "color^2"],
-                    "fuzziness": "AUTO",
+                    # typos only on 5+ letter words, first letter must match:
+                    # "wear" must not match "gear", "sheos" still finds "shoes"
+                    "fuzziness": "AUTO:5,8",
+                    "prefix_length": 1,
                     "minimum_should_match": "60%",
                 }
             })
 
             # ── Hard filters (category, brand, price, discount, stock) ────────────
             # These MUST match — they represent core user intent.
+        # Only filter on what the parser is sure of. A typo-corrected guess
+        # ("aquarum" -> "aquarius"?) only lifts matching products up the list.
+        fuzzy = set(parsed.get("fuzzy") or [])
         if parsed["category"]:
-            filter_clauses.append({"term": {"category": parsed["category"]}})
+            if "category" in fuzzy:
+                should_clauses.append({"term": {"category": {"value": parsed["category"], "boost": 3.0}}})
+            else:
+                filter_clauses.append({"term": {"category": parsed["category"]}})
         if parsed["brand"]:
-            filter_clauses.append({"term": {"brand": parsed["brand"]}})
+            # With an explicit order ("cheapest adidas shoes") results are
+            # ranked by price, so a preference can't show: filter instead.
+            if "brand" in fuzzy or (settings.BRAND_MODE == "boost" and not parsed.get("sort_by")):
+                # Brand as a strong preference instead of a hard rule: catalog
+                # brand fields are often inconsistent ("Nike" vs "NIKE Inc").
+                should_clauses.append({"term": {"brand": {"value": parsed["brand"], "boost": 6.0}}})
+            else:
+                filter_clauses.append({"term": {"brand": parsed["brand"]}})
 
         price_filter = {}
         if parsed["price_min"] is not None:
@@ -370,6 +411,18 @@ class ProductService:
             should_clauses.append({"term": {"gender": {"value": parsed["gender"], "boost": 2.5}}})
             should_clauses.append({"term": {"gender": {"value": "unisex", "boost": 1.5}}})
 
+        # The whole query text always counts toward relevance, even when the
+        # parser turned most of it into filters ("best earbuds" -> category):
+        # otherwise every product passing the filters would score the same.
+        if parsed.get("text"):
+            should_clauses.append({
+                "multi_match": {
+                    "query": parsed["text"],
+                    "fields": ["name^5", "brand^3", "category^2", "color^2", "description"],
+                    "boost": settings.TEXT_BOOST,
+                }
+            })
+
         # If nothing to search on, do match_all
         if not must_clauses and not filter_clauses and not should_clauses:
             must_clauses.append({"match_all": {}})
@@ -388,11 +441,31 @@ class ProductService:
                 }
             },
             "sort": sort_clause,
+            "_source": {"excludes": ["embedding"]},
         }
 
-        print(f"ES Query: {json.dumps(search_body, default=str)}")
+        if settings.LOG_QUERIES:
+            print(f"ES Query: {json.dumps(search_body, default=str)}")
         res = es_client.search(index=settings.ES_INDEX, body=search_body)
         results = [_map_hit(h) for h in res["hits"]["hits"]]
+
+        # ── Meaning-based search, fused with the keyword results ──────────────
+        # Same hard filters, so "nike under 3000" stays nike and under 3000.
+        # Skipped when the user asked for an explicit order ("cheapest").
+        if settings.SEARCH_MODE == "hybrid" and not parsed.get("sort_by"):
+            semantic = ProductService._semantic_search(query, filter_clauses, size)
+            if semantic:
+                results = _rrf_merge([results, semantic], size)
+
+        # ── Stage 3: re-rank the top candidates with a cross-encoder ──────────
+        if settings.RERANK and results and not parsed.get("sort_by"):
+            from app.utils import reranker
+
+            if reranker.ENABLED:
+                try:
+                    results = reranker.rerank(query.strip(), results, settings.RERANK_DEPTH)
+                except Exception as e:  # keep stage-2 order
+                    print(f"Re-ranking skipped: {e}")
 
         # ── Progressive fallback — only when 0 results ────────────────────────
         # IMPORTANT: We never drop category. It is the most critical intent signal.
@@ -405,6 +478,35 @@ class ProductService:
         # Cache for 2 minutes
         cache.set(f"search:{ck}", results, ttl=120)
         return results
+
+    @staticmethod
+    def _semantic_search(query: str, filter_clauses: list, size: int) -> List[dict]:
+        """Products whose embedding is closest in meaning to the query, among
+        those passing the hard filters. Below SEMANTIC_MIN_SIMILARITY a match is
+        treated as no match, so nonsense queries still reach the fallback."""
+        from app.utils import embeddings
+
+        if not embeddings.ENABLED:
+            return []
+        try:
+            qv = list(embeddings.embed_query(query.strip().lower()))
+            body = {
+                "size": min(size, 200),
+                "min_score": 1.0 + settings.SEMANTIC_MIN_SIMILARITY,
+                "query": {
+                    "script_score": {
+                        "query": {"bool": {"filter": filter_clauses + [{"exists": {"field": "embedding"}}]}},
+                        "script": {"source": "cosineSimilarity(params.qv, 'embedding') + 1.0",
+                                   "params": {"qv": qv}},
+                    }
+                },
+                "_source": {"excludes": ["embedding"]},
+            }
+            res = es_client.search(index=settings.ES_INDEX, body=body)
+            return [_map_hit(h) for h in res["hits"]["hits"]]
+        except Exception as e:  # keyword results still stand
+            print(f"Semantic search skipped: {e}")
+            return []
 
     # ------------------------------------------------------------------
     # SEARCH WITH METADATA (returns dict with results + did_you_mean)

@@ -1,0 +1,40 @@
+{
+  "split": "dev",
+  "queries": 250,
+  "results": {
+    "Plain BM25 (no query understanding)": {
+      "ndcg10": 0.5024800545453527,
+      "exact10": 0.5037428571428568,
+      "zero": 0.012,
+      "p50_ms": 8.119500009343028
+    },
+    "CART rules only": {
+      "ndcg10": 0.48216180325064145,
+      "exact10": 0.47948095238095256,
+      "zero": 0.012,
+      "p50_ms": 50.48460001125932
+    },
+    "CART hybrid (v3)": {
+      "ndcg10": 0.5445509026644483,
+      "exact10": 0.5498492063492062,
+      "zero": 0.0,
+      "p50_ms": 106.38359998119995
+    },
+    "CART v4: hybrid + re-ranker (top 20)": {
+      "ndcg10": 0.5686920181092366,
+      "exact10": 0.5654952380952378,
+      "zero": 0.0,
+      "p50_ms": 249.05919999582693
+    }
+  },
+  "task1_rerank_judged": {
+    "BM25 order": 0.8186897452085388,
+    "Original re-ranker": 0.8311500826260507,
+    "Fine-tuned re-ranker (shipped)": 0.8423586762361474
+  },
+  "original_v2_before_this_change": {
+    "ndcg10": 0.325,
+    "exact10": 0.339,
+    "note": "commit 2de0bfd, same queries and index"
+  }
+}
