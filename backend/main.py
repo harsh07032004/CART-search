@@ -129,22 +129,19 @@ async def _load_nlp_data():
 
 
 # ---------------------------------------------------------------------------
-# Keep-Alive: self-ping thread to prevent Render free-tier spin-down
+# Keep-Alive: optional self-ping (off unless KEEP_ALIVE_URL is set)
 # ---------------------------------------------------------------------------
 
 def _keep_alive_worker(interval_seconds: int = 600):
-    """Daemon thread that pings /health every `interval_seconds` (default 10 min).
-    Keeps the Render process warm so the next real request doesn't cold-boot.
-    A slightly randomised delay prevents clock-aligned thundering herd."""
-    # Wait for the server to fully start before the first ping
+    """Daemon thread that pings KEEP_ALIVE_URL/health every `interval_seconds`
+    (default 10 min). The hosted demo doesn't need it: an external scheduled
+    ping (.github/workflows/keep-alive.yml) keeps the Space awake instead."""
     from app.config import settings
 
-    # Render only counts *inbound* traffic, so ping the public URL; pinging
-    # localhost never prevented spin-down. Skip entirely when not on Render.
-    if not settings.RENDER_EXTERNAL_URL:
-        print("[KeepAlive] RENDER_EXTERNAL_URL not set - keep-alive disabled")
+    if not settings.KEEP_ALIVE_URL:
+        print("[KeepAlive] KEEP_ALIVE_URL not set - self-ping disabled")
         return
-    url = settings.RENDER_EXTERNAL_URL.rstrip("/") + "/health"
+    url = settings.KEEP_ALIVE_URL.rstrip("/") + "/health"
     time.sleep(30)
     while True:
         try:

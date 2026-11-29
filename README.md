@@ -1,7 +1,7 @@
 # CART — NLP-Powered E-Commerce Search Engine
 
 **Live demo:** https://harsh07032004.github.io/CART-NLP-Search-v2/ · **API docs:** https://cart-v2-api.onrender.com/docs
-(free tier: kept warm 08:30-20:30 IST; outside that the first request can take ~50 s)
+(free tier: kept awake 09:00-18:00 IST; outside that the first request can take ~50 s while the page shows "waking up")
 
 
 > **Full-stack placement project** demonstrating production-grade NLP, Elasticsearch search, and modern React development with a clean, deployable architecture.
@@ -39,11 +39,11 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Voice Search** | Web Speech API microphone button — speak your query in English |
 | **"Did You Mean?"** | Fuzzy spell-correction hints for misspelled brands and categories |
 | **Live Entity Chips** | Real-time AI parsing chips show what the engine understood as you type |
-| **Dual-Write Safety** | Every product write goes to MongoDB (primary) + Elasticsearch (secondary) with 3-attempt backoff retry; failures are logged to `sync_failures` and replayed via `POST /resync` |
+| **Dual-Write Safety** | Every create/update/delete goes to MongoDB (source of truth) first, then Elasticsearch with 3-attempt retry; missed ES writes are logged to `sync_failures` and replayed from MongoDB's current state via `POST /resync` |
 | **Similar Products** | `GET /recommendations/similar/{id}` — Elasticsearch `more_like_this` within the same category, boosted by brand |
 | **Search Analytics** | Every search is logged; `GET /analytics/stats` reports volume, zero-result rate and click-through rate; `GET /analytics/top-searches` |
 | **In-Memory TTL Cache** | 2-minute cache per search query, 5-minute cache for product list — no Redis required |
-| **Keep-Alive System** | Daemon thread (backend) + `useKeepAlive` hook (frontend) prevent Render free-tier cold starts |
+| **Keep-Alive System** | Scheduled GitHub Action pings the API on a budget that fits Render's 750 free hours; `useKeepAlive` hook (frontend) shows a "waking up" toast and retries during a cold start |
 | **User Ratings** | Submit per-product star ratings; averaged and persisted back to MongoDB + Elasticsearch |
 | **Add Product Form** | Create products directly from the UI; auto-discovers synonyms via Datamuse API |
 | **Filter Sidebar** | Client-side filtering by category, price range, and minimum rating |
@@ -63,10 +63,11 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Fixed "Did you mean" false corrections** | `"boat earphones in stock"` used to suggest *"boots earphone in fastrack"*; valid brands, categories, synonyms and intent words are no longer "corrected" |
 | **Typo categories** | `"sheos for men"` now resolves to `shoes` (lemmatisation breaks on typos, so the surface form is also fuzzy-matched) |
 | **`POST /resync` + `GET /sync-status`** | The resync routine existed but had no endpoint |
+| **Update/delete are synced too** | Only creates used to be retried; a failed MongoDB update still changed Elasticsearch. Now MongoDB goes first, and every missed ES write is recorded and replayed (`tests/test_sync.py`) |
 | **Similar-products + analytics endpoints** | The frontend already called `/recommendations/*` and `/analytics/*`, which returned 404 — the "similar products" strip was always empty |
 | **Cache invalidation on writes** | Updates/deletes now clear cached searches instead of serving stale results for 2 minutes |
 | **Optional API key on writes** | Set `ADMIN_API_KEY` to require `X-API-Key` on POST/PUT/DELETE/resync |
-| **CORS + keep-alive fixes** | Wildcard origin no longer combined with credentials; keep-alive pings the public `RENDER_EXTERNAL_URL` (pinging localhost never prevented spin-down) |
+| **CORS + keep-alive fixes** | Wildcard origin no longer combined with credentials. The server no longer pings itself 24/7: that alone used up Render's 750 free monthly hours and got every free service suspended. A scheduled ping within a fixed hour budget replaces it |
 | **Tests + CI/CD** | 73 pytest tests (parser, fallback ladder, API auth, and end-to-end tests against real Elasticsearch 7.17 + MongoDB service containers) run on GitHub Actions with the frontend build and Docker image builds |
 | **Docker** | Backend `Dockerfile` + `docker-compose.yml` (Elasticsearch, MongoDB, backend, frontend) for one-command local setup |
 | **Removed dead code** | Unused Firebase placeholder config and the stale `bun.lockb` |
@@ -142,7 +143,7 @@ CART_MINIMAL/
 ├── runtime.txt                   # Python 3.11
 │
 ├── backend/
-│   ├── main.py                   # FastAPI app, lifespan startup, keep-alive daemon thread
+│   ├── main.py                   # FastAPI app, lifespan startup, optional keep-alive thread
 │   ├── Dockerfile
 │   ├── eval/                     # Labeled parser benchmark + scorer
 │   ├── tests/                    # pytest: parser, search service, API, ES/Mongo integration
@@ -317,8 +318,9 @@ When 0 results found, filters are relaxed in order — **category is NEVER dropp
 
 ### Dual-Write with Retry
 - **MongoDB** = source of truth (inserted first)
-- **Elasticsearch** = search index (indexed with exponential backoff: 0.5s, 1s)
-- **`sync_failures` collection** = audit log for failed ES writes, re-synced via `/refresh-nlp`
+- **Elasticsearch** = search index, written second (3 attempts, 0.5 s / 1 s back-off)
+- If MongoDB fails, Elasticsearch is not touched, so the index never gets ahead of the database
+- **`sync_failures` collection** = which ids Elasticsearch missed and whether it was an index or a delete. `POST /resync` re-reads each document from MongoDB and re-indexes it (or deletes it if it's gone), so a replay can never write stale data
 
 ### In-Memory TTL Cache
 Custom `InMemoryCache` class — no Redis, no external dependency:

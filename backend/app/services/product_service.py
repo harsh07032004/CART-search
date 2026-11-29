@@ -45,29 +45,65 @@ _DEFAULT_SORT = [
 # Helpers
 # ---------------------------------------------------------------------------
 
-def _es_index_with_retry(doc_id: str, doc: dict, max_attempts: int = 3) -> bool:
-    """Index a document into Elasticsearch with exponential-backoff retry.
+def _retry(action, label: str, max_attempts: int = 3) -> bool:
+    """Run an Elasticsearch call with linear back-off (0.5 s, 1 s).
     Returns True on success, False after all attempts fail."""
     for attempt in range(1, max_attempts + 1):
         try:
-            es_client.index(index=settings.ES_INDEX, id=doc_id, body=doc)
-            es_client.indices.refresh(index=settings.ES_INDEX)
+            action()
             return True
         except Exception as e:
-            print(f"ES index attempt {attempt}/{max_attempts} failed for {doc_id}: {e}")
+            print(f"ES {label} attempt {attempt}/{max_attempts} failed: {e}")
             if attempt < max_attempts:
-                time.sleep(0.5 * attempt)  # 0.5s, 1s back-off
+                time.sleep(0.5 * attempt)
+    return False
 
-    # All attempts failed — log to sync_failures
+
+def _record_sync_failure(doc_id: str, op: str) -> None:
+    """Remember that Elasticsearch missed a write ("index" or "delete").
+    Only the id and the operation are stored: on replay the latest version is
+    read from MongoDB, so an old snapshot can never overwrite newer data."""
     try:
         sync_failures.update_one(
             {"mongo_id": doc_id},
-            {"$set": {"mongo_id": doc_id, "doc": doc, "failed_at": datetime.utcnow()}},
+            {"$set": {"mongo_id": doc_id, "op": op, "failed_at": datetime.utcnow()}},
             upsert=True,
         )
     except Exception as db_err:
         print(f"Failed to log sync failure: {db_err}")
 
+
+def _es_doc_from_mongo(doc: dict) -> dict:
+    es_doc = {k: v for k, v in doc.items() if k != "_id"}
+    es_doc["mongo_id"] = str(doc["_id"])
+    return es_doc
+
+
+def _es_index_with_retry(doc_id: str, doc: dict, max_attempts: int = 3) -> bool:
+    """Index (create or fully replace) a document in Elasticsearch, logging a
+    sync failure if every attempt fails."""
+    def _index():
+        es_client.index(index=settings.ES_INDEX, id=doc_id, body=doc)
+        es_client.indices.refresh(index=settings.ES_INDEX)
+
+    if _retry(_index, f"index {doc_id}", max_attempts):
+        return True
+    _record_sync_failure(doc_id, "index")
+    return False
+
+
+def _es_delete_with_retry(doc_id: str, max_attempts: int = 3) -> bool:
+    def _delete():
+        try:
+            es_client.delete(index=settings.ES_INDEX, id=doc_id)
+        except Exception as e:  # already gone counts as success
+            if getattr(e, "status_code", None) != 404:
+                raise
+        es_client.indices.refresh(index=settings.ES_INDEX)
+
+    if _retry(_delete, f"delete {doc_id}", max_attempts):
+        return True
+    _record_sync_failure(doc_id, "delete")
     return False
 
 
@@ -499,23 +535,23 @@ class ProductService:
             if update_data.get(field):
                 update_data[field] = update_data[field].lower().strip()
 
+        # 1. MongoDB is the source of truth: if it fails, touch nothing else.
         try:
-            product_collection.update_one(
-                {"_id": ObjectId(product_id)},
+            oid = ObjectId(product_id)
+            res = product_collection.update_one(
+                {"_id": oid},
                 {"$set": {**update_data, "updated_at": datetime.utcnow()}},
             )
         except Exception as e:
             print(f"Mongo update failed: {e}")
+            return None
+        if res.matched_count == 0:
+            return None
 
-        try:
-            es_client.update(
-                index=settings.ES_INDEX,
-                id=product_id,
-                body={"doc": update_data},
-            )
-            es_client.indices.refresh(index=settings.ES_INDEX)
-        except Exception as e:
-            print(f"ES update failed: {e}")
+        # 2. Re-index the full, current document (an index call is idempotent,
+        #    so retries and later replays can't apply a change twice).
+        doc = product_collection.find_one({"_id": oid})
+        _es_index_with_retry(product_id, _es_doc_from_mongo(doc))
 
         _invalidate_caches()
         return ProductService.get_product(product_id)
@@ -525,33 +561,39 @@ class ProductService:
     # ------------------------------------------------------------------
     @staticmethod
     def delete_product(product_id: str) -> bool:
-        success = False
         try:
-            product_collection.delete_one({"_id": ObjectId(product_id)})
-            success = True
+            res = product_collection.delete_one({"_id": ObjectId(product_id)})
         except Exception as e:
             print(f"Mongo delete failed: {e}")
+            return False  # keep the search index unchanged too
+        if res.deleted_count == 0:
+            return False
 
-        try:
-            es_client.delete(index=settings.ES_INDEX, id=product_id)
-            es_client.indices.refresh(index=settings.ES_INDEX)
-        except Exception as e:
-            print(f"ES delete failed: {e}")
-
+        _es_delete_with_retry(product_id)
         _invalidate_caches()
-        return success
+        return True
 
     # ------------------------------------------------------------------
     # RESYNC
     # ------------------------------------------------------------------
     @staticmethod
     def resync_failed() -> dict:
+        """Replay every write Elasticsearch missed, using MongoDB's current
+        state: a document that still exists is re-indexed, one that is gone
+        is deleted from the index."""
         failures = list(sync_failures.find({}))
         resynced, still_failed = 0, 0
         for f in failures:
             mongo_id = f["mongo_id"]
-            doc = f.get("doc", {})
-            if _es_index_with_retry(mongo_id, doc, max_attempts=2):
+            try:
+                doc = product_collection.find_one({"_id": ObjectId(mongo_id)})
+            except Exception:
+                doc = None
+            if doc is not None:
+                ok = _es_index_with_retry(mongo_id, _es_doc_from_mongo(doc), max_attempts=2)
+            else:
+                ok = _es_delete_with_retry(mongo_id, max_attempts=2)
+            if ok:
                 sync_failures.delete_one({"mongo_id": mongo_id})
                 resynced += 1
             else:

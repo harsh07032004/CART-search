@@ -1,16 +1,38 @@
-name: Keep demo backend warm
+name: Keep demo backends awake
 
-# Render free web services sleep after 15 min idle (~50 s cold start).
-# Ping every 10 min from 08:30 to 20:30 IST (03:00-15:00 UTC) only, so the
-# workspace stays inside Render's 750 free instance-hours per month.
+# Both demo APIs run on Render's free plan: a service sleeps after 15 min
+# without traffic, and the whole account gets 750 free instance-hours a month.
+# If those hours run out, Render suspends every free service until the 1st.
+#
+# Budget: both APIs are pinged every 5 min from 09:00 to 18:00 IST
+# (03:30-12:30 UTC), i.e. 2 services x 9 h x 31 days = ~560 h, which leaves
+# ~190 h for visitors outside that window. Outside it, the first request wakes
+# the API in ~50 s and both web pages show a "waking up" message meanwhile.
+# Each repo pings both APIs, so one disabled workflow doesn't take a demo down.
 on:
   schedule:
-    - cron: "*/10 3-14 * * *"
+    - cron: "33-59/5 3 * * *"
+    - cron: "3-59/5 4-11 * * *"
+    - cron: "3-29/5 12 * * *"
   workflow_dispatch:
+
+permissions:
+  actions: write   # to re-enable this workflow (see last step)
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Ping API
-        run: curl -fsS --max-time 90 "${{ vars.API_URL }}/health" || true
+      - name: Ping CART API
+        run: curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 90 "https://cart-v2-api.onrender.com/health"
+      - name: Ping DocIntel API
+        if: always()
+        run: curl -fsS --retry 3 --retry-delay 20 --retry-all-errors --max-time 90 "https://docintel-v2-api.onrender.com/health"
+      # GitHub turns off scheduled workflows after 60 days without a push.
+      # Re-enabling through the API resets that timer, so the pings never stop.
+      - name: Keep this schedule enabled
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-alive.yml/enable"
