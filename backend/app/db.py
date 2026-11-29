@@ -40,8 +40,9 @@ def vector_mapping() -> dict:
 def vector_script(qv: list) -> dict:
     """Score = 1 + cosine similarity, on both engines."""
     if is_opensearch():
-        return {"source": "knn_score", "lang": "knn",
-                "params": {"field": "embedding", "query_value": qv, "space_type": "cosinesimil"}}
+        # OpenSearch k-NN Painless function: plain cosine, same scale as ES
+        return {"lang": "painless", "source": "1.0 + cosineSimilarity(params.query_value, doc[params.field])",
+                "params": {"field": "embedding", "query_value": qv}}
     return {"source": "cosineSimilarity(params.qv, 'embedding') + 1.0", "params": {"qv": qv}}
 
 
