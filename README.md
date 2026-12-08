@@ -39,10 +39,10 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Voice Search** | Web Speech API microphone button — speak your query in English |
 | **"Did You Mean?"** | Fuzzy spell-correction hints for misspelled brands and categories |
 | **Live Entity Chips** | Real-time AI parsing chips show what the engine understood as you type |
-| **Dual-Write Safety** | Every create/update/delete goes to MongoDB (source of truth) first, then Elasticsearch with 3-attempt retry; missed ES writes are logged to `sync_failures` and replayed from MongoDB's current state via `POST /resync` |
+| **Crash-safe index sync** | MongoDB is the source of truth. Each write marks the product in the same atomic update; a reconciler (start-up, every 30 s, `POST /resync`) copies anything still marked, and the index refuses a version older than the one it holds |
 | **Similar Products** | `GET /recommendations/similar/{id}` — Elasticsearch `more_like_this` within the same category, boosted by brand |
 | **Search Analytics** | Every search is logged; `GET /analytics/stats` reports volume, zero-result rate and click-through rate; `GET /analytics/top-searches` |
-| **In-Memory TTL Cache** | 2-minute cache per search query, 5-minute cache for product list — no Redis required |
+| **In-Memory TTL Cache** | 2-minute cache per search query, 5-minute cache for product list, thread-safe and size-limited — no Redis required |
 | **Keep-Alive System** | Scheduled GitHub Action pings the API on a budget that fits Render's 750 free hours; `useKeepAlive` hook (frontend) shows a "waking up" toast and retries during a cold start |
 | **User Ratings** | Submit per-product star ratings; averaged and persisted back to MongoDB + Elasticsearch |
 | **Add Product Form** | Create products directly from the UI; auto-discovers synonyms via Datamuse API |
@@ -51,6 +51,39 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Responsive Cart** | Add/remove/adjust quantity, order summary with tax calculation, checkout confirmation |
 | **Render Deployment** | One-click `render.yaml` for full-stack deployment (Python web + static site) |
 
+
+---
+
+## Reliability and load: measured
+
+**Keeping search and database in agreement.** A product write goes to MongoDB, then to the search
+index. If the server died between the two, the old code lost the second step for good, because the
+failure was only logged after retries had run. Now the product is marked in the same MongoDB write
+and a reconciler finishes the job. Deletes, which cannot carry a mark, are noted before they happen.
+
+| 30 writes cut off by a simulated crash (10 creates, 10 updates, 10 deletes) | Products still wrong after recovery |
+|---|---|
+| Before | 30 |
+| After | 0 |
+
+**Searching while others search.** Routes were `async def` but called blocking database clients, so
+one request at a time held the whole server. They now run on a thread pool.
+
+| 32 concurrent users, distinct queries | Requests/s | p95 | `/health` p95 during load |
+|---|---|---|---|
+| Search engine on the same machine: before → after | 45 → 56 | 1.09 s → 0.74 s | 3.5 s → 0.52 s |
+| 30 ms added to each search-engine call: before → after | 14 → 58 | 3.8 s → 0.73 s | 11.7 s → 0.46 s |
+| 30 ms, vector search and re-ranker on, 16 users: before → after | 7 → 25 | 4.4 s → 0.80 s | 12.4 s → 0.36 s |
+
+Conditions: one GitHub Actions runner (4 vCPU), Elasticsearch 7.17 and MongoDB 7 in containers,
+the demo catalogue, 600 requests (200 with models), cache bypassed by using distinct queries. The
+30 ms delay stands in for a hosted cluster. It is a comparison, not a capacity figure for the free
+host. Reproduce with the **Reliability benchmark** workflow (`backend/eval/reliability/`).
+
+**Limits.** The cache lives in one process. A delete that races a very slow older write relies on
+the writer re-checking MongoDB. Writes now wait for the next index refresh, up to about a second.
+Twenty products edited concurrently stayed correct both before and after, so the version guard is
+protection that the tests exercise, not a bug this benchmark caught.
 
 ---
 
@@ -72,7 +105,7 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Cache invalidation on writes** | Updates/deletes now clear cached searches instead of serving stale results for 2 minutes |
 | **Optional API key on writes** | Set `ADMIN_API_KEY` to require `X-API-Key` on POST/PUT/DELETE/resync |
 | **CORS + keep-alive fixes** | Wildcard origin no longer combined with credentials. The server no longer pings itself 24/7: that alone used up Render's 750 free monthly hours and got every free service suspended. A scheduled ping within a fixed hour budget replaces it |
-| **Tests + CI/CD** | 73 pytest tests (parser, fallback ladder, API auth, and end-to-end tests against real Elasticsearch 7.17 + MongoDB service containers) run on GitHub Actions with the frontend build and Docker image builds |
+| **Tests + CI/CD** | 97 pytest tests (parser, fallback ladder, API auth, and end-to-end tests against real Elasticsearch 7.17 + MongoDB service containers) run on GitHub Actions with the frontend build and Docker image builds |
 | **Docker** | Backend `Dockerfile` + `docker-compose.yml` (Elasticsearch, MongoDB, backend, frontend) for one-command local setup |
 | **Removed dead code** | Unused Firebase placeholder config and the stale `bun.lockb` |
 
