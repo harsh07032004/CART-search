@@ -5,17 +5,19 @@ if not hasattr(np, 'float_'):
     np.float_ = np.float64
 
 from pymongo import MongoClient
+import elasticsearch
 from elasticsearch import Elasticsearch
 from app.config import settings
 
 # MongoDB
-mongo_client = MongoClient(settings.MONGO_URI)
+mongo_client = MongoClient(settings.MONGO_URI, serverSelectionTimeoutMS=5000)  # fail fast, not after 30 s
 db = mongo_client[settings.MONGO_DB]
 product_collection = db["products"]
 synonym_collection = db["synonyms"]
 
 # Elasticsearch
-es_client = Elasticsearch(settings.ES_HOST)
+# requests run on a thread pool: keep enough connections open (the 7.x client keeps 10)
+es_client = Elasticsearch(settings.ES_HOST, **({"maxsize": 40} if elasticsearch.__version__[0] < 8 else {}))
 
 _ENGINE: dict = {}
 
@@ -67,6 +69,7 @@ def init_es_index():
                             "stock": {"type": "integer"},
                             "color": {"type": "keyword"},
                             "gender": {"type": "keyword"},
+                            "sync_version": {"type": "long"},
                             "embedding": vector_mapping(),
                         }
                     }

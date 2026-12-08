@@ -1,7 +1,8 @@
 """
 Product Service — handles create, search, get, update, delete with:
-- Dual-write safety (MongoDB primary + Elasticsearch secondary with retry)
-- sync_failures collection for divergence recovery
+- MongoDB as the source of truth; Elasticsearch is a copy that is made to match it
+- Crash-safe sync: a write marks the product `dirty` in the same MongoDB operation,
+  and a reconciler repairs anything still marked (see sync_product / reconcile)
 - Result caching (2-minute TTL per query string)
 - Proper sorting and scoring
 - Sort-intent awareness (cheapest, best rated, newest, etc.)
@@ -17,9 +18,9 @@ from bson import ObjectId
 from app import models
 from app.db import product_collection, es_client, db, settings, vector_script
 from app.utils.query_parser import parse_query, get_autocomplete_suggestions
-from app.cache import cache, cache_key, cached
+from app.cache import cache, cache_key
 
-# Collection that logs ES-index failures for later resync
+# Deletes in progress and writes that Elasticsearch refused, kept until the index matches
 sync_failures = db["sync_failures"]
 
 # ---------------------------------------------------------------------------
@@ -60,60 +61,116 @@ def _retry(action, label: str, max_attempts: int = 3) -> bool:
 
 
 def _record_sync_failure(doc_id: str, op: str) -> None:
-    """Remember that Elasticsearch missed a write ("index" or "delete").
-    Only the id and the operation are stored: on replay the latest version is
-    read from MongoDB, so an old snapshot can never overwrite newer data."""
-    try:
-        sync_failures.update_one(
-            {"mongo_id": doc_id},
-            {"$set": {"mongo_id": doc_id, "op": op, "failed_at": datetime.utcnow()}},
-            upsert=True,
-        )
-    except Exception as db_err:
-        print(f"Failed to log sync failure: {db_err}")
+    """Remember that the index may not match MongoDB for this id. Only the id
+    and the operation are stored: a replay reads MongoDB's current state."""
+    sync_failures.update_one(
+        {"mongo_id": doc_id},
+        {"$set": {"mongo_id": doc_id, "op": op, "failed_at": datetime.utcnow()}},
+        upsert=True,
+    )
+
+
+# Internal bookkeeping that never leaves the service.
+_PRIVATE = ("_id", "dirty", "version")
 
 
 def _es_doc_from_mongo(doc: dict) -> dict:
     from app.db import add_embeddings
 
-    es_doc = {k: v for k, v in doc.items() if k != "_id"}
+    es_doc = {k: v for k, v in doc.items() if k not in _PRIVATE}
     es_doc["mongo_id"] = str(doc["_id"])
+    es_doc["sync_version"] = doc.get("version", 0)
     add_embeddings([es_doc])
     return es_doc
 
 
-def _es_index_with_retry(doc_id: str, doc: dict, max_attempts: int = 3) -> bool:
-    """Index (create or fully replace) a document in Elasticsearch, logging a
-    sync failure if every attempt fails."""
-    def _index():
-        es_client.index(index=settings.ES_INDEX, id=doc_id, body=doc)
-        es_client.indices.refresh(index=settings.ES_INDEX)
+# The index itself refuses to replace a document with an older version of it, so a
+# slow request or a late retry cannot undo a newer write.
+_UPSERT_UNLESS_OLDER = (
+    "if (ctx._source.sync_version == null || ctx._source.sync_version <= params.doc.sync_version)"
+    " { ctx._source = params.doc } else { ctx.op = 'none' }"
+)
 
-    if _retry(_index, f"index {doc_id}", max_attempts):
+
+def _write_index(doc_id: str, es_doc: dict) -> None:
+    es_client.update(
+        index=settings.ES_INDEX,
+        id=doc_id,
+        body={
+            "scripted_upsert": True,
+            "upsert": {},
+            "script": {"lang": "painless", "source": _UPSERT_UNLESS_OLDER, "params": {"doc": es_doc}},
+        },
+        refresh="wait_for",  # the caller sees its own write
+        retry_on_conflict=5,
+    )
+
+
+def _delete_from_index(doc_id: str) -> None:
+    try:
+        es_client.delete(index=settings.ES_INDEX, id=doc_id, refresh="wait_for")
+    except Exception as e:  # already gone counts as success
+        if getattr(e, "status_code", None) != 404:
+            raise
+
+
+def sync_product(doc_id: str, max_attempts: int = 3) -> bool:
+    """Make the search index match MongoDB for one product. Safe to call any
+    number of times, from any process. Returns False if it is still out of date."""
+    try:
+        oid = ObjectId(doc_id)
+    except Exception:
+        sync_failures.delete_one({"mongo_id": doc_id})
         return True
-    _record_sync_failure(doc_id, "index")
-    return False
+
+    for _ in range(3):  # again if the product changed while we were writing
+        doc = product_collection.find_one({"_id": oid})
+        if doc is None:
+            ok = _retry(lambda: _delete_from_index(doc_id), f"delete {doc_id}", max_attempts)
+        else:
+            es_doc = _es_doc_from_mongo(doc)
+            ok = _retry(lambda: _write_index(doc_id, es_doc), f"index {doc_id}", max_attempts)
+        if not ok:
+            _record_sync_failure(doc_id, "delete" if doc is None else "index")
+            return False
+        latest = product_collection.find_one({"_id": oid})
+        if (latest is None) == (doc is None) and (doc is None or latest.get("version") == doc.get("version")):
+            break
+    else:
+        return False  # stays marked; the reconciler will come back
+
+    if doc is not None:
+        # only clears the mark if nobody wrote a newer version meanwhile
+        product_collection.update_one({"_id": oid, "version": doc.get("version")}, {"$unset": {"dirty": ""}})
+    sync_failures.delete_one({"mongo_id": doc_id})
+    return True
 
 
-def _es_delete_with_retry(doc_id: str, max_attempts: int = 3) -> bool:
-    def _delete():
-        try:
-            es_client.delete(index=settings.ES_INDEX, id=doc_id)
-        except Exception as e:  # already gone counts as success
-            if getattr(e, "status_code", None) != 404:
-                raise
-        es_client.indices.refresh(index=settings.ES_INDEX)
+def _out_of_sync(limit: int = 500) -> set:
+    ids = {str(d["_id"]) for d in product_collection.find({"dirty": True}, {"_id": 1}).limit(limit)}
+    ids.update(f["mongo_id"] for f in sync_failures.find({}).limit(limit))
+    return ids
 
-    if _retry(_delete, f"delete {doc_id}", max_attempts):
-        return True
-    _record_sync_failure(doc_id, "delete")
-    return False
+
+def reconcile(limit: int = 500) -> dict:
+    """Repair every product whose index copy may be wrong, including writes cut
+    off by a crash. Runs at start-up, on a timer and from POST /resync."""
+    resynced, still_failed = 0, 0
+    for doc_id in _out_of_sync(limit):
+        if sync_product(doc_id, max_attempts=2):
+            resynced += 1
+        else:
+            still_failed += 1
+    if resynced:
+        _invalidate_caches()
+    return {"resynced": resynced, "still_failed": still_failed}
 
 
 def _map_hit(hit: dict) -> dict:
     """Normalize an ES hit into a consistent frontend-ready dict."""
     data = hit["_source"].copy()
     data.pop("embedding", None)
+    data.pop("sync_version", None)
     data["id"] = hit["_id"]
     # Computed average rating from userRatings array
     user_ratings = data.get("userRatings", [])
@@ -209,17 +266,12 @@ class ProductService:
 
         product_dict["created_at"] = datetime.utcnow()
 
-        # 1. MongoDB (primary)
-        result = product_collection.insert_one(product_dict)
+        # 1. MongoDB first, already marked as not yet searchable
+        result = product_collection.insert_one({**product_dict, "version": 1, "dirty": True})
         str_id = str(result.inserted_id)
 
-        # 2. Elasticsearch (secondary) — with retry
-        es_doc = {k: v for k, v in product_dict.items() if k != "_id"}
-        es_doc["mongo_id"] = str_id
-        from app.db import add_embeddings
-
-        add_embeddings([es_doc])
-        _es_index_with_retry(str_id, es_doc)
+        # 2. then the search index; if this process dies here, the mark remains
+        sync_product(str_id)
 
         # Invalidate product-list cache
         _invalidate_caches()
@@ -337,8 +389,8 @@ class ProductService:
         ck = cache_key(query.lower().strip(), size, nlp_ready)
         cached_result = cache.get(f"search:{ck}")
         if cached_result is not None:
-            print(f"Cache HIT: search '{query}'")
             return cached_result
+        generation = cache.generation
 
         must_clauses = []
         filter_clauses = []   # hard: category, brand, price, discount, stock
@@ -478,8 +530,8 @@ class ProductService:
             )
 
 
-        # Cache for 2 minutes
-        cache.set(f"search:{ck}", results, ttl=120)
+        # Cache for 2 minutes, unless a product changed while we were searching
+        cache.set(f"search:{ck}", results, ttl=120, generation=generation)
         return results
 
     @staticmethod
@@ -590,8 +642,8 @@ class ProductService:
     def get_all_products(limit: int = 200) -> List[dict]:
         cached_result = cache.get("all_products")
         if cached_result is not None:
-            print("Cache HIT: all_products")
             return cached_result
+        generation = cache.generation
 
         res = es_client.search(
             index=settings.ES_INDEX,
@@ -606,7 +658,7 @@ class ProductService:
         )
         results = [_map_hit(h) for h in res["hits"]["hits"]]
         if results:  # never cache an empty catalog (e.g. during first-boot seeding)
-            cache.set("all_products", results, ttl=300)  # 5 min
+            cache.set("all_products", results, ttl=300, generation=generation)  # 5 min
         return results
 
     # ------------------------------------------------------------------
@@ -622,8 +674,8 @@ class ProductService:
             try:
                 doc = product_collection.find_one({"_id": ObjectId(product_id)})
                 if doc:
-                    doc["id"] = str(doc.pop("_id"))
-                    return doc
+                    public = {k: v for k, v in doc.items() if k not in _PRIVATE}
+                    return {**public, "id": str(doc["_id"])}
             except Exception:
                 pass
             return None
@@ -642,11 +694,12 @@ class ProductService:
                 update_data[field] = update_data[field].lower().strip()
 
         # 1. MongoDB is the source of truth: if it fails, touch nothing else.
+        #    The change, the new version and the mark are one atomic write.
         try:
             oid = ObjectId(product_id)
             res = product_collection.update_one(
                 {"_id": oid},
-                {"$set": {**update_data, "updated_at": datetime.utcnow()}},
+                {"$set": {**update_data, "updated_at": datetime.utcnow(), "dirty": True}, "$inc": {"version": 1}},
             )
         except Exception as e:
             print(f"Mongo update failed: {e}")
@@ -654,10 +707,8 @@ class ProductService:
         if res.matched_count == 0:
             return None
 
-        # 2. Re-index the full, current document (an index call is idempotent,
-        #    so retries and later replays can't apply a change twice).
-        doc = product_collection.find_one({"_id": oid})
-        _es_index_with_retry(product_id, _es_doc_from_mongo(doc))
+        # 2. Copy the current document to the search index
+        sync_product(product_id)
 
         _invalidate_caches()
         return ProductService.get_product(product_id)
@@ -668,14 +719,18 @@ class ProductService:
     @staticmethod
     def delete_product(product_id: str) -> bool:
         try:
-            res = product_collection.delete_one({"_id": ObjectId(product_id)})
+            oid = ObjectId(product_id)
+            # a deleted product cannot carry a mark, so note the delete first
+            _record_sync_failure(product_id, "delete")
+            res = product_collection.delete_one({"_id": oid})
         except Exception as e:
             print(f"Mongo delete failed: {e}")
             return False  # keep the search index unchanged too
         if res.deleted_count == 0:
+            sync_failures.delete_one({"mongo_id": product_id})
             return False
 
-        _es_delete_with_retry(product_id)
+        sync_product(product_id)
         _invalidate_caches()
         return True
 
@@ -684,30 +739,10 @@ class ProductService:
     # ------------------------------------------------------------------
     @staticmethod
     def resync_failed() -> dict:
-        """Replay every write Elasticsearch missed, using MongoDB's current
-        state: a document that still exists is re-indexed, one that is gone
-        is deleted from the index."""
-        failures = list(sync_failures.find({}))
-        resynced, still_failed = 0, 0
-        for f in failures:
-            mongo_id = f["mongo_id"]
-            try:
-                doc = product_collection.find_one({"_id": ObjectId(mongo_id)})
-            except Exception:
-                doc = None
-            if doc is not None:
-                ok = _es_index_with_retry(mongo_id, _es_doc_from_mongo(doc), max_attempts=2)
-            else:
-                ok = _es_delete_with_retry(mongo_id, max_attempts=2)
-            if ok:
-                sync_failures.delete_one({"mongo_id": mongo_id})
-                resynced += 1
-            else:
-                still_failed += 1
-
+        outcome = reconcile()
         _invalidate_caches()
-        return {"resynced": resynced, "still_failed": still_failed}
+        return outcome
 
     @staticmethod
     def sync_status() -> dict:
-        return {"pending_failures": sync_failures.count_documents({})}
+        return {"pending_failures": len(_out_of_sync())}

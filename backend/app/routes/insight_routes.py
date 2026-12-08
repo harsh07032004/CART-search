@@ -37,7 +37,7 @@ def log_search(query: str, parsed: dict, total: int) -> None:
 # ---------------------------------------------------------------------------
 
 @router.get("/recommendations/similar/{product_id}")
-async def similar_products(product_id: str, limit: int = Query(default=6, ge=1, le=20)):
+def similar_products(product_id: str, limit: int = Query(default=6, ge=1, le=20)):
     """Content-based similar items: Elasticsearch more_like_this on name and
     description, restricted to the same category, boosted by same brand."""
     try:
@@ -73,7 +73,7 @@ async def similar_products(product_id: str, limit: int = Query(default=6, ge=1, 
 
 
 @router.get("/recommendations/trending")
-async def trending_products(limit: int = Query(default=10, ge=1, le=50)):
+def trending_products(limit: int = Query(default=10, ge=1, le=50)):
     """Highest-rated in-stock products, ties broken by discount."""
     body = {
         "size": limit,
@@ -92,7 +92,7 @@ async def trending_products(limit: int = Query(default=10, ge=1, le=50)):
 # ---------------------------------------------------------------------------
 
 @router.get("/analytics/stats")
-async def analytics_stats(days: int = Query(default=7, ge=1, le=90)):
+def analytics_stats(days: int = Query(default=7, ge=1, le=90)):
     """Search volume, zero-result rate and click-through rate for the window."""
     since = datetime.utcnow() - timedelta(days=days)
     total = search_logs.count_documents({"ts": {"$gte": since}})
@@ -109,7 +109,7 @@ async def analytics_stats(days: int = Query(default=7, ge=1, le=90)):
 
 
 @router.get("/analytics/top-searches")
-async def top_searches(
+def top_searches(
     days: int = Query(default=7, ge=1, le=90),
     limit: int = Query(default=20, ge=1, le=100),
 ):
@@ -132,7 +132,7 @@ async def top_searches(
 
 
 @router.post("/analytics/click")
-async def log_click(query: str, product_id: str, position: int = 0):
+def log_click(query: str, product_id: str, position: int = 0):
     """Record a result click (used for click-through rate)."""
     click_logs.insert_one({
         "query": query.lower().strip(),

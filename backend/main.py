@@ -1,5 +1,7 @@
 import os
 import asyncio
+import logging
+import uuid
 import threading
 import time
 import requests as _requests
@@ -8,12 +10,17 @@ import numpy as np
 if not hasattr(np, "float_"):
     np.float_ = np.float64
 
-from fastapi import FastAPI
+from elasticsearch.exceptions import ConnectionError as ESConnectionError
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+from pymongo.errors import ConnectionFailure
 
 from app.routes import product_routes, insight_routes
 from app.db import init_es_index
 from contextlib import asynccontextmanager
+
+log = logging.getLogger("cart")
 
 # @app.on_event("startup")
 # async def startup_event():
@@ -29,6 +36,9 @@ async def lifespan(app : FastAPI):
 
     # 2. Load NLP data in background (non-blocking — server accepts requests immediately)
     asyncio.create_task(_load_nlp_data())
+
+    # 2b. Repair index writes that a crash or an outage left unfinished
+    threading.Thread(target=_reconcile_worker, daemon=True).start()
 
     # 3. Start keep-alive daemon thread
     ka_thread = threading.Thread(target=_keep_alive_worker, daemon=True)
@@ -50,6 +60,27 @@ app = FastAPI(
 
 from app.config import settings
 
+
+@app.middleware("http")
+async def request_id_and_errors(request: Request, call_next):
+    """One place for unexpected errors: outages are 503, bugs are 500, and the
+    reply carries an id to find in the logs instead of the exception text."""
+    request_id = request.headers.get("x-request-id", "")[:64] or uuid.uuid4().hex[:12]
+    try:
+        response = await call_next(request)
+    except Exception as e:
+        outage = isinstance(e, (ESConnectionError, ConnectionFailure))
+        log.error("request %s %s %s failed", request_id, request.method, request.url.path, exc_info=e)
+        response = JSONResponse(
+            status_code=503 if outage else 500,
+            content={"detail": "Search is temporarily unavailable" if outage else "Something went wrong",
+                     "request_id": request_id},
+        )
+    response.headers["x-request-id"] = request_id
+    return response
+
+
+# added after the middleware above, so CORS headers are put on error replies too
 _origins = [o.strip() for o in settings.CORS_ORIGINS.split(",") if o.strip()] or ["*"]
 app.add_middleware(
     CORSMiddleware,
@@ -136,6 +167,27 @@ async def _load_nlp_data():
         print("Startup: NLP is ready")
 
 
+def _reconcile_worker():
+    from app.config import settings
+    from app.db import product_collection
+    from app.services.product_service import reconcile
+
+    if settings.RECONCILE_SECONDS <= 0:
+        return
+    try:
+        product_collection.create_index("dirty", sparse=True)  # only marked products are listed
+    except Exception as e:
+        log.warning("could not create the reconcile index: %s", e)
+    while True:
+        try:
+            outcome = reconcile()
+            if outcome["resynced"] or outcome["still_failed"]:
+                log.warning("reconciled the search index: %s", outcome)
+        except Exception as e:  # the database may be down; try again next time
+            log.warning("reconcile failed: %s", e)
+        time.sleep(settings.RECONCILE_SECONDS)
+
+
 # ---------------------------------------------------------------------------
 # Keep-Alive: optional self-ping (off unless KEEP_ALIVE_URL is set)
 # ---------------------------------------------------------------------------
@@ -187,6 +239,22 @@ def read_root():
 def health_check():
     """Health probe — used by keep-alive pinger and Render health checks."""
     return {"status": "healthy", "nlp_ready": _nlp_ready}
+
+
+@app.get("/ready")
+def ready():
+    """Can this instance actually serve? Unlike /health it checks both stores."""
+    from app.db import es_client, mongo_client
+
+    checks = {}
+    for name, ping in (("mongodb", lambda: mongo_client.admin.command("ping")),
+                       ("search", lambda: es_client.info())):
+        try:
+            ping()
+            checks[name] = "up"
+        except Exception:
+            checks[name] = "down"
+    return JSONResponse(checks, status_code=200 if set(checks.values()) == {"up"} else 503)
 
 
 @app.get("/nlp-status")

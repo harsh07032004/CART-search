@@ -1,0 +1,53 @@
+# Compares this branch with main on the same runner: index correctness and search under load.
+name: Reliability benchmark
+
+on:
+  workflow_dispatch:
+  push:
+    branches: ["upgrade/**"]
+
+jobs:
+  compare:
+    runs-on: ubuntu-latest
+    services:
+      elasticsearch:
+        image: docker.elastic.co/elasticsearch/elasticsearch:7.17.25
+        env:
+          discovery.type: single-node
+          xpack.security.enabled: "false"
+          ES_JAVA_OPTS: -Xms512m -Xmx512m
+        ports: ["9200:9200"]
+        options: >-
+          --health-cmd "curl -fs http://localhost:9200/_cluster/health"
+          --health-interval 10s --health-retries 15
+      mongo:
+        image: mongo:7
+        ports: ["27017:27017"]
+    env:
+      ES_HOST: http://localhost:9200
+      MONGO_URI: mongodb://localhost:27017
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - run: pip install -r backend/requirements.txt
+      - run: git worktree add "$RUNNER_TEMP/base" "${BASE_REF:-origin/main}"
+      - name: Index correctness after crashes and concurrent edits
+        run: |
+          nproc
+          for code in "$RUNNER_TEMP/base/backend" backend; do
+            python backend/eval/reliability/sync_faults.py "$code" | grep ^RESULT | tee -a results.txt
+          done
+      - name: Search under load
+        run: |
+          for flags in "" "--delay-ms 30" "--delay-ms 30 --models --requests 200 --concurrency 16"; do
+            for code in "$RUNNER_TEMP/base/backend" backend; do
+              python backend/eval/reliability/load.py "$code" $flags | grep ^RESULT | tee -a results.txt
+            done
+          done
+      - run: cat results.txt >> "$GITHUB_STEP_SUMMARY"

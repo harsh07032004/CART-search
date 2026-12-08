@@ -22,6 +22,7 @@ class Settings(BaseSettings):
     TEXT_BOOST: float = 1.0              # weight of the whole-query text match
     RERANK: bool = True                  # stage 3: cross-encoder re-ranks the top candidates
     RERANK_DEPTH: int = 20               # how many top candidates it reorders (keeps the free host fast)
+    RECONCILE_SECONDS: int = 30          # how often unfinished index writes are repaired (0 = off)
     LOG_QUERIES: bool = False            # print every ES query body (debugging)
 
     model_config = {

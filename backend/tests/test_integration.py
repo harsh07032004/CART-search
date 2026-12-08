@@ -106,3 +106,28 @@ def test_analytics_records_searches(client):
 def test_resync_and_status(client):
     assert client.post("/resync").status_code == 200
     assert "pending_failures" in client.get("/sync-status").json()
+
+
+def test_index_refuses_an_older_version(client):
+    from app.db import es_client
+    from app.services.product_service import _write_index
+
+    pid = client.get("/search", params={"q": "samsung phone"}).json()[0]["id"]
+    current = es_client.get(index=settings.ES_INDEX, id=pid)["_source"]
+    _write_index(pid, {**current, "price": 1, "sync_version": current["sync_version"] - 1})
+    assert es_client.get(index=settings.ES_INDEX, id=pid)["_source"]["price"] == current["price"]
+    _write_index(pid, {**current, "price": 2, "sync_version": current["sync_version"] + 1})
+    assert es_client.get(index=settings.ES_INDEX, id=pid)["_source"]["price"] == 2
+
+
+def test_a_write_that_never_reached_the_index_is_repaired(client):
+    from bson import ObjectId
+    from app.db import es_client, product_collection
+
+    pid = client.get("/search", params={"q": "nike shoes"}).json()[0]["id"]
+    # what a crash right after the MongoDB write leaves behind
+    product_collection.update_one({"_id": ObjectId(pid)}, {"$set": {"price": 123, "dirty": True}, "$inc": {"version": 1}})
+    assert client.get("/sync-status").json()["pending_failures"] >= 1
+    assert client.post("/resync").json()["still_failed"] == 0
+    assert es_client.get(index=settings.ES_INDEX, id=pid)["_source"]["price"] == 123
+    assert client.get("/ready").status_code == 200

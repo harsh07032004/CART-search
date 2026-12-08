@@ -208,7 +208,8 @@ def add_synonyms(field: str, key: str, new_synonyms: list):
     updated = list(set(current + [s.lower() for s in new_synonyms]))
 
     if len(updated) > len(current):
-        SYNONYM_MAP[field][key] = updated
+        # replace the dict rather than grow it: other threads may be iterating it
+        SYNONYM_MAP[field] = {**SYNONYM_MAP[field], key: updated}
         try:
             synonym_collection.update_one(
                 {"_id": field},
@@ -228,7 +229,7 @@ def load_synonyms_from_db():
             # Merge (don't overwrite hardcoded defaults)
             for k, v in data.items():
                 existing = SYNONYM_MAP.get(_id, {}).get(k, [])
-                SYNONYM_MAP.setdefault(_id, {})[k] = list(set(existing + v))
+                SYNONYM_MAP[_id] = {**SYNONYM_MAP.get(_id, {}), k: list(set(existing + v))}
         print(f"Synonyms loaded from DB for: {list(SYNONYM_MAP.keys())}")
     except Exception as e:
         print(f"Error loading synonyms from DB: {e}")
