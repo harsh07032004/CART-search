@@ -1,10 +1,8 @@
-# Compares this branch with main on the same runner: index correctness and search under load.
+# Compares this code with the version before the upgrade (BASE) on the same runner: index correctness and search under load.
 name: Reliability benchmark
 
 on:
   workflow_dispatch:
-  push:
-    branches: ["upgrade/**"]
 
 jobs:
   compare:
@@ -36,7 +34,7 @@ jobs:
           cache: pip
           cache-dependency-path: backend/requirements.txt
       - run: pip install -r backend/requirements.txt
-      - run: git worktree add "$RUNNER_TEMP/base" "${BASE_REF:-origin/main}"
+      - run: git worktree add "$RUNNER_TEMP/base" 298fc20  # last commit before the upgrade
       - name: Index correctness after crashes and concurrent edits
         run: |
           nproc

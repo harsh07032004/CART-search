@@ -1,8 +1,9 @@
 # CART — NLP-Powered E-Commerce Search Engine
 
-**Live demo:** https://harsh07032004.github.io/CART-NLP-Search-v2/ · **API docs:** https://cart-v2-api.onrender.com/docs
-(free tier: kept awake 09:00-18:00 IST; outside that the first request can take ~50 s while the page shows "waking up")
-
+This is the reliability and load upgrade of
+[CART-NLP-Search-v2](https://github.com/harsh07032004/CART-NLP-Search-v2). That repository has the
+[live demo](https://harsh07032004.github.io/CART-NLP-Search-v2/), which runs the earlier code; **this version is not deployed**.
+Run it locally with Docker (below).
 
 > **Full-stack placement project** demonstrating production-grade NLP, Elasticsearch search, and modern React development with a clean, deployable architecture.
 
@@ -43,7 +44,6 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 | **Similar Products** | `GET /recommendations/similar/{id}` — Elasticsearch `more_like_this` within the same category, boosted by brand |
 | **Search Analytics** | Every search is logged; `GET /analytics/stats` reports volume, zero-result rate and click-through rate; `GET /analytics/top-searches` |
 | **In-Memory TTL Cache** | 2-minute cache per search query, 5-minute cache for product list, thread-safe and size-limited — no Redis required |
-| **Keep-Alive System** | Scheduled GitHub Action pings the API on a budget that fits Render's 750 free hours; `useKeepAlive` hook (frontend) shows a "waking up" toast and retries during a cold start |
 | **User Ratings** | Submit per-product star ratings; averaged and persisted back to MongoDB + Elasticsearch |
 | **Add Product Form** | Create products directly from the UI; auto-discovers synonyms via Datamuse API |
 | **Filter Sidebar** | Client-side filtering by category, price range, and minimum rating |
