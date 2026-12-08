@@ -12,6 +12,7 @@ Set SEMANTIC_SEARCH=0 to turn the whole thing off (keyword search only).
 from __future__ import annotations
 
 import os
+import threading
 from functools import lru_cache
 
 import numpy as np
@@ -23,6 +24,9 @@ DIMS = 384
 MAX_TOKENS = 64          # product titles and queries are short
 BATCH = 32
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
+
+# Requests run in parallel; model runs are capped so they cannot exhaust a small host's memory.
+MODEL_SLOTS = threading.Semaphore(int(os.environ.get("MODEL_PARALLEL", "2")))
 
 
 @lru_cache(maxsize=1)
@@ -52,7 +56,8 @@ def _embed(texts: list[str]) -> np.ndarray:
             "attention_mask": np.array([e.attention_mask for e in enc], dtype=np.int64),
             "token_type_ids": np.array([e.type_ids for e in enc], dtype=np.int64),
         }
-        out.append(sess.run(None, {k: v for k, v in feed.items() if k in names})[0][:, 0])
+        with MODEL_SLOTS:
+            out.append(sess.run(None, {k: v for k, v in feed.items() if k in names})[0][:, 0])
     vecs = np.concatenate(out).astype(np.float32)
     return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)
 
