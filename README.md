@@ -78,7 +78,7 @@ one request at a time held the whole server. They now run on a thread pool.
 Conditions: one GitHub Actions runner (4 vCPU), Elasticsearch 7.17 and MongoDB 7 in containers,
 the demo catalogue, 600 requests (200 with models), cache bypassed by using distinct queries. The
 30 ms delay stands in for a hosted cluster. It is a comparison, not a capacity figure for the free
-host. Reproduce with the **Reliability benchmark** workflow (`backend/eval/reliability/`).
+host. Reproduce with the **Reliability benchmark** workflow (`backend/eval/reliability/`). Figures are from the first of two runs; throughput in the second was within 3%. In the same-machine case the median was slightly higher after the change (0.50 s → 0.56 s) while the slow tail improved.
 
 **Limits.** The cache lives in one process. A delete that races a very slow older write relies on
 the writer re-checking MongoDB. Writes now wait for the next index refresh, up to about a second.
