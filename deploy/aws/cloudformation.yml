@@ -1,0 +1,100 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  CART search backend on one EC2 server (Elasticsearch, MongoDB, FastAPI) behind CloudFront for HTTPS.
+  Region: ap-south-1 (Mumbai). Delete the stack to stop all charges.
+
+Parameters:
+  InstanceType:
+    Type: String
+    Default: t3.small
+    AllowedValues: [t3.small, t3.medium, c7i-flex.large]
+  CloudFrontPrefixList:
+    Type: String
+    Default: pl-9aa247f3
+    Description: AWS-managed list of CloudFront addresses (this value is for ap-south-1)
+  Image:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+
+Resources:
+  Firewall:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Web traffic from CloudFront only; no SSH
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourcePrefixListId: !Ref CloudFrontPrefixList
+
+  Address:
+    Type: AWS::EC2::EIP
+
+  Server:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref Image
+      InstanceType: !Ref InstanceType
+      SecurityGroupIds: [!GetAtt Firewall.GroupId]
+      # never pay for CPU bursts beyond the instance price
+      CreditSpecification:
+        CPUCredits: standard
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true}
+      MetadataOptions:
+        HttpTokens: required
+      Tags: [{Key: Name, Value: cart-search}]
+      UserData:
+        Fn::Base64: |
+          #!/bin/bash
+          set -eux
+          fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+          echo '/swapfile none swap sw 0 0' >> /etc/fstab
+          echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-es.conf && sysctl --system
+          dnf install -y docker git cronie
+          systemctl enable --now docker crond
+          mkdir -p /usr/local/lib/docker/cli-plugins
+          curl -fsSL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+          git clone --depth 1 https://github.com/harsh07032004/CART-search.git /opt/cart
+          cd /opt/cart
+          docker build -t cart-api backend
+          docker compose -f deploy/aws/docker-compose.yml up -d
+          # visitors can add and edit products, so put the demo catalogue back every night (03:00 IST)
+          echo '30 21 * * * root cd /opt/cart && docker compose -f deploy/aws/docker-compose.yml exec -T api python seed_fast.py && docker compose -f deploy/aws/docker-compose.yml restart api' > /etc/cron.d/cart-reset
+
+  AddressLink:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt Address.AllocationId
+      InstanceId: !Ref Server
+
+  Https:
+    Type: AWS::CloudFront::Distribution
+    DependsOn: AddressLink
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: cart-search API
+        PriceClass: PriceClass_200
+        Origins:
+          - Id: server
+            # the server's public DNS name, built from the fixed address
+            DomainName: !Sub
+              - ec2-${Dashed}.${AWS::Region}.compute.amazonaws.com
+              - Dashed: !Join ["-", !Split [".", !GetAtt Address.PublicIp]]
+            CustomOriginConfig:
+              OriginProtocolPolicy: http-only
+              OriginReadTimeout: 60
+        DefaultCacheBehavior:
+          TargetOriginId: server
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # no caching
+          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # pass the request through
+
+Outputs:
+  ApiUrl:
+    Value: !Sub https://${Https.DomainName}
+    Description: Public HTTPS address of the API (ready about 10 minutes after the stack completes)

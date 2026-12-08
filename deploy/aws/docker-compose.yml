@@ -1,0 +1,46 @@
+# The whole backend on one small server: search engine, database and API.
+# Only the API is reachable from outside; the two stores stay on the private network.
+x-defaults: &defaults
+  restart: unless-stopped
+  logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
+
+services:
+  elasticsearch:
+    <<: *defaults
+    image: docker.elastic.co/elasticsearch/elasticsearch:7.17.25
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - xpack.ml.enabled=false
+      - ingest.geoip.downloader.enabled=false
+      - ES_JAVA_OPTS=-Xms512m -Xmx512m
+    volumes: [search-data:/usr/share/elasticsearch/data]
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fs http://localhost:9200/_cluster/health || exit 1"]
+      interval: 10s
+      retries: 30
+
+  mongo:
+    <<: *defaults
+    image: mongo:7
+    command: ["--wiredTigerCacheSizeGB", "0.25"]
+    volumes: [mongo-data:/data/db]
+
+  api:
+    <<: *defaults
+    image: cart-api
+    environment:
+      - MONGO_URI=mongodb://mongo:27017
+      - MONGO_DB=cart_search
+      - ES_HOST=http://elasticsearch:9200
+      - ES_INDEX=products
+      - AUTO_SEED=1
+      - CORS_ORIGINS=${CORS_ORIGINS:-https://cart-search.harshshettyrm.workers.dev}
+    ports: ["${API_PORT:-80}:8000"]
+    depends_on:
+      elasticsearch: {condition: service_healthy}
+      mongo: {condition: service_started}
+
+volumes:
+  search-data:
+  mongo-data:

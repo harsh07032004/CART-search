@@ -99,3 +99,28 @@ jobs:
         run: docker build -t cart-backend ./backend
       - name: Build frontend image
         run: docker build -t cart-frontend ./frontend
+
+  # the exact stack the AWS server runs: search must work before any money is spent on it
+  deploy-stack:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo sysctl -w vm.max_map_count=262144
+      - run: docker build -t cart-api backend
+      - run: API_PORT=8000 docker compose -f deploy/aws/docker-compose.yml up -d
+      - name: Wait for the seeded catalogue, then search
+        run: |
+          for i in $(seq 1 60); do
+            n=$(curl -fs "http://localhost:8000/search?q=nike+shoes" | python -c "import sys,json;print(len(json.load(sys.stdin)))" || echo 0)
+            [ "$n" -gt 0 ] && break
+            sleep 5
+          done
+          curl -fs http://localhost:8000/ready
+          curl -fs "http://localhost:8000/search/meta?q=cheapest+red+nike+shoes+under+3000" | head -c 600
+          echo
+          curl -fs http://localhost:8000/nlp-status
+          test "$n" -gt 0
+          docker stats --no-stream
+      - if: failure()
+        run: docker compose -f deploy/aws/docker-compose.yml logs --tail 80
+
