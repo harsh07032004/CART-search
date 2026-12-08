@@ -11,7 +11,6 @@ Run it locally with Docker (below).
 [![React](https://img.shields.io/badge/Frontend-React_18-61DAFB?logo=react&logoColor=black)](https://react.dev/)
 [![Elasticsearch](https://img.shields.io/badge/Search-Elasticsearch_7-005571?logo=elasticsearch&logoColor=white)](https://www.elastic.co/)
 [![MongoDB](https://img.shields.io/badge/Database-MongoDB_Atlas-47A248?logo=mongodb&logoColor=white)](https://www.mongodb.com/)
-[![Render](https://img.shields.io/badge/Deployed-Render-46E3B7?logo=render&logoColor=black)](https://render.com/)
 
 ---
 
@@ -367,8 +366,8 @@ The [`render.yaml`](render.yaml) at the project root configures both services:
 
 | Service | Type | Details |
 |---|---|---|
-| `cart-api` | Python Web Service | `uvicorn main:app`, `/health` health check |
-| `cart-frontend` | Static Site | `npm run build`, SPA rewrites enabled |
+| `cart-search-api` | Python Web Service | `uvicorn main:app`, `/health` health check |
+| `cart-search-frontend` | Static Site | `npm run build`, SPA rewrites enabled |
 
 Set these environment variables in the Render dashboard:
 - `MONGO_URI` — MongoDB Atlas connection string
