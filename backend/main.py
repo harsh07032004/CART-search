@@ -13,10 +13,11 @@ if not hasattr(np, "float_"):
 from elasticsearch.exceptions import ConnectionError as ESConnectionError
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
 from pymongo.errors import ConnectionFailure
 
 from app.routes import product_routes, insight_routes
+from app import metrics
 from app.db import init_es_index
 from contextlib import asynccontextmanager
 
@@ -66,10 +67,12 @@ async def request_id_and_errors(request: Request, call_next):
     """One place for unexpected errors: outages are 503, bugs are 500, and the
     reply carries an id to find in the logs instead of the exception text."""
     request_id = request.headers.get("x-request-id", "")[:64] or uuid.uuid4().hex[:12]
+    started = time.perf_counter()
     try:
         response = await call_next(request)
     except Exception as e:
         outage = isinstance(e, (ESConnectionError, ConnectionFailure))
+        metrics.ERRORS.labels("outage" if outage else "bug").inc()
         log.error("request %s %s %s failed", request_id, request.method, request.url.path, exc_info=e)
         response = JSONResponse(
             status_code=503 if outage else 500,
@@ -77,6 +80,7 @@ async def request_id_and_errors(request: Request, call_next):
                      "request_id": request_id},
         )
     response.headers["x-request-id"] = request_id
+    metrics.observe(request, response.status_code, time.perf_counter() - started)
     return response
 
 
@@ -239,6 +243,18 @@ def read_root():
 def health_check():
     """Health probe — used by keep-alive pinger and Render health checks."""
     return {"status": "healthy", "nlp_ready": _nlp_ready}
+
+
+@app.get("/metrics", include_in_schema=False)
+def prometheus_metrics():
+    """Prometheus scrape target: request counts and latency per route, model queueing, index backlog."""
+    try:
+        from app.services.product_service import _out_of_sync
+        metrics.BACKLOG.set(len(_out_of_sync(5000)))
+    except Exception:  # a store outage must not break the scrape
+        metrics.BACKLOG.set(-1)
+    body, content_type = metrics.render()
+    return Response(body, media_type=content_type)
 
 
 @app.get("/ready")

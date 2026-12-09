@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from app.metrics import timed_slot
 from app.utils.embeddings import MODEL_SLOTS
 
 ENABLED = os.environ.get("RERANK", "1") != "0"
@@ -80,7 +81,7 @@ def scores(query: str, docs: list[dict]) -> np.ndarray:
             "attention_mask": np.array([e.attention_mask for e in enc], dtype=np.int64),
             "token_type_ids": np.array([e.type_ids for e in enc], dtype=np.int64),
         }
-        with MODEL_SLOTS:
+        with timed_slot(MODEL_SLOTS):
             out.append(sess.run(None, {k: v for k, v in feed.items() if k in names})[0][:, 0])
     return np.concatenate(out).astype(np.float32)
 

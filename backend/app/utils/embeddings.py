@@ -26,6 +26,8 @@ BATCH = 32
 QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 
 # Requests run in parallel; model runs are capped so they cannot exhaust a small host's memory.
+from app.metrics import timed_slot
+
 MODEL_SLOTS = threading.Semaphore(int(os.environ.get("MODEL_PARALLEL", "2")))
 
 
@@ -56,7 +58,7 @@ def _embed(texts: list[str]) -> np.ndarray:
             "attention_mask": np.array([e.attention_mask for e in enc], dtype=np.int64),
             "token_type_ids": np.array([e.type_ids for e in enc], dtype=np.int64),
         }
-        with MODEL_SLOTS:
+        with timed_slot(MODEL_SLOTS):
             out.append(sess.run(None, {k: v for k, v in feed.items() if k in names})[0][:, 0])
     vecs = np.concatenate(out).astype(np.float32)
     return vecs / np.linalg.norm(vecs, axis=1, keepdims=True)

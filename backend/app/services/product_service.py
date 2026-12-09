@@ -19,6 +19,7 @@ from app import models
 from app.db import product_collection, es_client, db, settings, vector_script
 from app.utils.query_parser import parse_query, get_autocomplete_suggestions
 from app.cache import cache, cache_key
+from app.metrics import RECONCILED
 
 # Deletes in progress and writes that Elasticsearch refused, kept until the index matches
 sync_failures = db["sync_failures"]
@@ -163,6 +164,8 @@ def reconcile(limit: int = 500) -> dict:
             still_failed += 1
     if resynced:
         _invalidate_caches()
+    RECONCILED.labels("resynced").inc(resynced)
+    RECONCILED.labels("failed").inc(still_failed)
     return {"resynced": resynced, "still_failed": still_failed}
 
 

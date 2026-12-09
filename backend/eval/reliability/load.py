@@ -11,6 +11,7 @@ import itertools
 import json
 import os
 import random
+import re
 import statistics
 import subprocess
 import sys
@@ -91,11 +92,28 @@ try:
         return round(statistics.quantiles(values, n=100)[p - 1], 1)
 
     latency = [ms for ms, _ in results]
+
+    def server_p95_ms():
+        """p95 as the server itself recorded it (Prometheus histogram at /metrics); None on code without metrics."""
+        try:
+            reply = requests.get(base + "/metrics", timeout=10)
+        except requests.RequestException:
+            return None
+        if reply.status_code != 200:
+            return None
+        pattern = re.compile(r'cart_http_request_seconds_bucket{le="([^"]+)",method="GET",route="/search/meta"} (S+)')
+        buckets = sorted((float("inf") if m[1] == "+Inf" else float(m[1]), float(m[2])) for m in map(pattern.match, reply.text.splitlines()) if m)
+        target, below, count = 0.95 * buckets[-1][1], 0.0, 0.0
+        for upper, total in buckets:
+            if total >= target:  # linear inside the bucket, as Prometheus' histogram_quantile does
+                return round((below + (upper - below) * (target - count) / max(total - count, 1)) * 1000, 1)
+            below, count = upper, total
+
     print("RESULT " + json.dumps({
         "code": str(backend), "delay_ms": args.delay_ms, "models": args.models,
         "requests": len(results), "concurrency": args.concurrency, "errors": sum(not ok for _, ok in results),
         "requests_per_second": round(len(results) / seconds, 1),
-        "p50_ms": pct(latency, 50), "p95_ms": pct(latency, 95), "health_p95_ms": pct(health, 95) if len(health) > 1 else None,
+        "p50_ms": pct(latency, 50), "p95_ms": pct(latency, 95), "server_p95_ms": server_p95_ms(), "health_p95_ms": pct(health, 95) if len(health) > 1 else None,
     }))
 finally:
     for p in processes:
