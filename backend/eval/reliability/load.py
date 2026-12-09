@@ -101,8 +101,17 @@ try:
             return None
         if reply.status_code != 200:
             return None
-        pattern = re.compile(r'cart_http_request_seconds_bucket{le="([^"]+)",method="GET",route="/search/meta"} (S+)')
-        buckets = sorted((float("inf") if m[1] == "+Inf" else float(m[1]), float(m[2])) for m in map(pattern.match, reply.text.splitlines()) if m)
+        found = {}
+        for line in reply.text.splitlines():
+            m = re.match(r'cart_http_request_seconds_bucket{(.*)} (S+)$', line)
+            if m:
+                labels = dict(re.findall(r'(w+)="([^"]*)"', m[1]))
+                if labels.get("method") == "GET" and labels.get("route", "").startswith("/search"):
+                    found.setdefault(labels["route"], []).append((float("inf") if labels["le"] == "+Inf" else float(labels["le"]), float(m[2])))
+        if not found:
+            print("no /search histogram in /metrics:", sorted({l.split("{")[0] for l in reply.text.splitlines() if not l.startswith("#")})[:8], file=sys.stderr)
+            return None
+        buckets = sorted(max(found.values(), key=lambda b: max(c for _, c in b)))
         target, below, count = 0.95 * buckets[-1][1], 0.0, 0.0
         for upper, total in buckets:
             if total >= target:  # linear inside the bucket, as Prometheus' histogram_quantile does
