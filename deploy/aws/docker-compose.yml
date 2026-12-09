@@ -1,5 +1,5 @@
 # The whole backend on one small server: search engine, database and API.
-# Only the API is reachable from outside; the two stores stay on the private network.
+# Only Caddy (HTTPS) is reachable from outside; the API and the two stores stay private.
 x-defaults: &defaults
   restart: unless-stopped
   logging: {driver: json-file, options: {max-size: "10m", max-file: "3"}}
@@ -36,11 +36,23 @@ services:
       - ES_INDEX=products
       - AUTO_SEED=1
       - CORS_ORIGINS=${CORS_ORIGINS:-https://cart-search.harshshettyrm.workers.dev}
-    ports: ["${API_PORT:-80}:8000"]
+    # loopback only; the CI check overrides this to reach it
+    ports: ["${API_PORT:-127.0.0.1:8000}:8000"]
     depends_on:
       elasticsearch: {condition: service_healthy}
       mongo: {condition: service_started}
 
+  # free HTTPS certificate for DOMAIN (a <ip>.sslip.io name); only started with COMPOSE_PROFILES=https
+  caddy:
+    <<: *defaults
+    profiles: ["https"]
+    image: caddy:2
+    command: ["caddy", "reverse-proxy", "--from", "${DOMAIN:-localhost}", "--to", "api:8000"]
+    ports: ["80:80", "443:443"]
+    volumes: [caddy-data:/data]
+    depends_on: [api]
+
 volumes:
+  caddy-data:
   search-data:
   mongo-data:

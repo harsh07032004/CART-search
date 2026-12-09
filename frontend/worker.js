@@ -1,6 +1,6 @@
 // Cloudflare Worker: serves the built frontend and forwards API calls to the AWS server.
-// The browser talks HTTPS to this Worker; the Worker talks plain HTTP to API_ORIGIN
-// (the server's public DNS name; Workers cannot fetch a bare IP address).
+// The browser talks HTTPS to this Worker, and the Worker talks HTTPS to API_ORIGIN
+// (a <ip>.sslip.io name; Workers cannot fetch a bare IP address).
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);

@@ -1,6 +1,6 @@
 // Frontend + API proxy on Cloudflare. API_ORIGIN is the AWS server's public DNS name, passed at deploy:
 //   VITE_API_URL=https://<this worker>.workers.dev npm run build
-//   npx wrangler deploy --var API_ORIGIN:http://ec2-<dashed-ip>.ap-south-1.compute.amazonaws.com
+//   npx wrangler deploy --var API_ORIGIN:https://<dashed-ip>.sslip.io   (the stack's ApiOrigin output)
 {
   "name": "cart-search",
   "main": "worker.js",

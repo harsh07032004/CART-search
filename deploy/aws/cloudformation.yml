@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  CART search backend on one EC2 server (Elasticsearch, MongoDB, FastAPI). HTTPS is added by a Cloudflare Worker.
+  CART search backend on one EC2 server (Elasticsearch, MongoDB, FastAPI, Caddy for HTTPS).
   Region: ap-south-1 (Mumbai). Delete the stack to stop all charges.
 
 Parameters:
@@ -16,12 +16,10 @@ Resources:
   Firewall:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Web port only (Elasticsearch and MongoDB are not exposed); no SSH
+      GroupDescription: Web ports 80 and 443 only (Elasticsearch and MongoDB are not exposed); no SSH
       SecurityGroupIngress:
-        - IpProtocol: tcp
-          FromPort: 80
-          ToPort: 80
-          CidrIp: 0.0.0.0/0
+        - {IpProtocol: tcp, FromPort: 80, ToPort: 80, CidrIp: 0.0.0.0/0}
+        - {IpProtocol: tcp, FromPort: 443, ToPort: 443, CidrIp: 0.0.0.0/0}
 
   Address:
     Type: AWS::EC2::EIP
@@ -42,23 +40,27 @@ Resources:
         HttpTokens: required
       Tags: [{Key: Name, Value: cart-search}]
       UserData:
-        Fn::Base64: |
-          #!/bin/bash
-          set -eux
-          fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
-          echo '/swapfile none swap sw 0 0' >> /etc/fstab
-          echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-es.conf && sysctl --system
-          dnf install -y docker git cronie
-          systemctl enable --now docker crond
-          mkdir -p /usr/local/lib/docker/cli-plugins
-          curl -fsSL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
-          chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
-          git clone --depth 1 https://github.com/harsh07032004/CART-search.git /opt/cart
-          cd /opt/cart
-          docker build -t cart-api backend
-          docker compose -f deploy/aws/docker-compose.yml up -d
-          # visitors can add and edit products, so put the demo catalogue back every night (03:00 IST)
-          echo '30 21 * * * root cd /opt/cart && docker compose -f deploy/aws/docker-compose.yml exec -T api python seed_fast.py && docker compose -f deploy/aws/docker-compose.yml restart api' > /etc/cron.d/cart-reset
+        Fn::Base64: !Sub
+          - |
+            #!/bin/bash
+            set -eux
+            fallocate -l 4G /swapfile && chmod 600 /swapfile && mkswap /swapfile && swapon /swapfile
+            echo '/swapfile none swap sw 0 0' >> /etc/fstab
+            echo 'vm.max_map_count=262144' > /etc/sysctl.d/99-es.conf && sysctl --system
+            dnf install -y docker git cronie
+            systemctl enable --now docker crond
+            mkdir -p /usr/local/lib/docker/cli-plugins
+            curl -fsSL https://github.com/docker/compose/releases/download/v2.32.4/docker-compose-linux-x86_64 -o /usr/local/lib/docker/cli-plugins/docker-compose
+            chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+            git clone --depth 1 https://github.com/harsh07032004/CART-search.git /opt/cart
+            cd /opt/cart
+            docker build -t cart-api backend
+            # HTTPS name for the fixed address, e.g. 13-202-52-180.sslip.io (a free wildcard DNS service)
+            printf 'DOMAIN=%s.sslip.io\nCOMPOSE_PROFILES=https\n' "$(echo ${Ip} | tr . -)" > deploy/aws/.env
+            docker compose -f deploy/aws/docker-compose.yml up -d
+            # visitors can add and edit products, so put the demo catalogue back every night (03:00 IST)
+            echo '30 21 * * * root cd /opt/cart && docker compose -f deploy/aws/docker-compose.yml exec -T api python seed_fast.py && docker compose -f deploy/aws/docker-compose.yml restart api' > /etc/cron.d/cart-reset
+          - Ip: !Ref Address
 
   AddressLink:
     Type: AWS::EC2::EIPAssociation
@@ -68,8 +70,8 @@ Resources:
 
 Outputs:
   ApiOrigin:
-    # the server's public DNS name, built from the fixed address; the Cloudflare Worker forwards to it
+    # HTTPS address of the server; the Cloudflare Worker forwards to it
     Value: !Sub
-      - http://ec2-${Dashed}.${AWS::Region}.compute.amazonaws.com
-      - Dashed: !Join ["-", !Split [".", !GetAtt Address.PublicIp]]
+      - https://${Dashed}.sslip.io
+      - Dashed: !Join ["-", !Split [".", !Ref Address]]
     Description: API address for the Cloudflare Worker (ready about 10 minutes after the stack completes)
