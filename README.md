@@ -61,7 +61,7 @@ The backend **parses these queries with NLP**, extracts structured intent (brand
 
 ## Metrics
 
-`GET /metrics` is a Prometheus scrape target. It reports requests and a latency histogram per route pattern (ids never create new series), unhandled errors split into store outages and bugs, how long requests queued for a free model slot, how many products the reconciler repaired or could not repair, and how many products are waiting to be repaired right now (read from the database at scrape time). The load test in `backend/eval/reliability/load.py` also reads the server's own p95 from this histogram and prints it as `server_p95_ms` next to the client-measured `p95_ms`, so the numbers can be checked against each other. No Prometheus or Grafana server is shipped; the endpoint is what one would scrape.
+`GET /metrics` is a Prometheus scrape target. It reports requests and a latency histogram per route pattern (ids never create new series), unhandled errors split into store outages and bugs, how long requests queued for a free model slot, how many products the reconciler repaired or could not repair, and how many products are waiting to be repaired right now (read from the database at scrape time). The load test in `backend/eval/reliability/load.py` also reads the server's own p95 from this histogram and prints it as `server_p95_ms` next to the client-measured `p95_ms`, as a coarse cross-check: the histogram only has a bucket from 0.5 s to 1 s, so its estimate (about 0.96 s in CI) sits above the exact client-side figure (about 0.8 s) and is good for spotting gross disagreement, not for quoting. No Prometheus or Grafana server is shipped; the endpoint is what one would scrape.
 
 ## Reliability and load: measured
 
