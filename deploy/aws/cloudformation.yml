@@ -1,6 +1,6 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  CART search backend on one EC2 server (Elasticsearch, MongoDB, FastAPI) behind CloudFront for HTTPS.
+  CART search backend on one EC2 server (Elasticsearch, MongoDB, FastAPI). HTTPS is added by a Cloudflare Worker.
   Region: ap-south-1 (Mumbai). Delete the stack to stop all charges.
 
 Parameters:
@@ -8,10 +8,6 @@ Parameters:
     Type: String
     Default: t3.small
     AllowedValues: [t3.small, t3.medium, c7i-flex.large]
-  CloudFrontPrefixList:
-    Type: String
-    Default: pl-9aa247f3
-    Description: AWS-managed list of CloudFront addresses (this value is for ap-south-1)
   Image:
     Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
     Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
@@ -20,12 +16,12 @@ Resources:
   Firewall:
     Type: AWS::EC2::SecurityGroup
     Properties:
-      GroupDescription: Web traffic from CloudFront only; no SSH
+      GroupDescription: Web port only (Elasticsearch and MongoDB are not exposed); no SSH
       SecurityGroupIngress:
         - IpProtocol: tcp
           FromPort: 80
           ToPort: 80
-          SourcePrefixListId: !Ref CloudFrontPrefixList
+          CidrIp: 0.0.0.0/0
 
   Address:
     Type: AWS::EC2::EIP
@@ -41,7 +37,7 @@ Resources:
         CPUCredits: standard
       BlockDeviceMappings:
         - DeviceName: /dev/xvda
-          Ebs: {VolumeSize: 30, VolumeType: gp3, Encrypted: true}
+          Ebs: {VolumeSize: 20, VolumeType: gp3, Encrypted: true}
       MetadataOptions:
         HttpTokens: required
       Tags: [{Key: Name, Value: cart-search}]
@@ -70,31 +66,10 @@ Resources:
       AllocationId: !GetAtt Address.AllocationId
       InstanceId: !Ref Server
 
-  Https:
-    Type: AWS::CloudFront::Distribution
-    DependsOn: AddressLink
-    Properties:
-      DistributionConfig:
-        Enabled: true
-        Comment: cart-search API
-        PriceClass: PriceClass_200
-        Origins:
-          - Id: server
-            # the server's public DNS name, built from the fixed address
-            DomainName: !Sub
-              - ec2-${Dashed}.${AWS::Region}.compute.amazonaws.com
-              - Dashed: !Join ["-", !Split [".", !GetAtt Address.PublicIp]]
-            CustomOriginConfig:
-              OriginProtocolPolicy: http-only
-              OriginReadTimeout: 60
-        DefaultCacheBehavior:
-          TargetOriginId: server
-          ViewerProtocolPolicy: redirect-to-https
-          AllowedMethods: [GET, HEAD, OPTIONS, PUT, POST, PATCH, DELETE]
-          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad          # no caching
-          OriginRequestPolicyId: b689b0a8-53d0-40ab-baf2-68738e2966ac  # pass the request through
-
 Outputs:
-  ApiUrl:
-    Value: !Sub https://${Https.DomainName}
-    Description: Public HTTPS address of the API (ready about 10 minutes after the stack completes)
+  ApiOrigin:
+    # the server's public DNS name, built from the fixed address; the Cloudflare Worker forwards to it
+    Value: !Sub
+      - http://ec2-${Dashed}.${AWS::Region}.compute.amazonaws.com
+      - Dashed: !Join ["-", !Split [".", !GetAtt Address.PublicIp]]
+    Description: API address for the Cloudflare Worker (ready about 10 minutes after the stack completes)

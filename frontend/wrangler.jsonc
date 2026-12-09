@@ -1,6 +1,19 @@
-// Static frontend on Cloudflare: `VITE_API_URL=<api> npm run build && npx wrangler deploy`
+// Frontend + API proxy on Cloudflare. API_ORIGIN is the AWS server's public DNS name, passed at deploy:
+//   VITE_API_URL=https://<this worker>.workers.dev npm run build
+//   npx wrangler deploy --var API_ORIGIN:http://ec2-<dashed-ip>.ap-south-1.compute.amazonaws.com
 {
   "name": "cart-search",
+  "main": "worker.js",
   "compatibility_date": "2026-10-01",
-  "assets": { "directory": "./dist", "not_found_handling": "single-page-application" }
+  "assets": {
+    "directory": "./dist",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    // API paths go to the Worker first; everything else is served as static files
+    "run_worker_first": [
+      "/search", "/search/*", "/products", "/products/*", "/recommendations/*",
+      "/analytics/*", "/health", "/ready", "/nlp-status", "/sync-status",
+      "/refresh-nlp", "/resync"
+    ]
+  }
 }
