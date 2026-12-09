@@ -2,8 +2,14 @@
 
 This is the reliability and load upgrade of
 [CART-NLP-Search-v2](https://github.com/harsh07032004/CART-NLP-Search-v2). That repository has the
-[live demo](https://harsh07032004.github.io/CART-NLP-Search-v2/), which runs the earlier code; **this version is not deployed**.
-Run it locally with Docker (below).
+[earlier live demo](https://harsh07032004.github.io/CART-NLP-Search-v2/), which still runs the earlier code.
+
+**Live demo of this version: https://cart-search.harshshettyrm.workers.dev** (try "cheapest red nike shoes under 3000").
+Where it runs: one AWS EC2 server in Mumbai (Elasticsearch, MongoDB and the FastAPI service in Docker Compose),
+created from a CloudFormation template in [`deploy/aws`](deploy/aws); Caddy gives the server a free HTTPS certificate;
+a Cloudflare Worker serves the React app and forwards API calls to the server. It is a single small server with no
+backups, and the demo catalogue is re-seeded every night (search can be briefly empty while that runs). A fresh server
+needs about 20 minutes after creation before the catalogue is searchable. Run it locally with Docker (below).
 
 > **Full-stack placement project** demonstrating production-grade NLP, Elasticsearch search, and modern React development with a clean, deployable architecture.
 
