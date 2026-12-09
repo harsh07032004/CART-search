@@ -103,9 +103,9 @@ try:
             return None
         found = {}
         for line in reply.text.splitlines():
-            m = re.match(r'cart_http_request_seconds_bucket{(.*)} (S+)$', line)
+            m = re.match(r'cart_http_request_seconds_bucket\{(.*)\} (\S+)$', line)
             if m:
-                labels = dict(re.findall(r'(w+)="([^"]*)"', m[1]))
+                labels = dict(re.findall(r'(\w+)="([^"]*)"', m[1]))
                 if labels.get("method") == "GET" and labels.get("route", "").startswith("/search"):
                     found.setdefault(labels["route"], []).append((float("inf") if labels["le"] == "+Inf" else float(labels["le"]), float(m[2])))
         if not found:
